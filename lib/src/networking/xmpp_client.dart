@@ -141,6 +141,12 @@ class XmppClient {
   void Function(ParsedEthoraEvent event)? onEthoraEvent;
   void Function(ParsedMembership membership)? onMembership;
   void Function(ParsedPresence presence)? onPresence;
+  void Function(ParsedMessageError error)? onMessageError;
+  void Function(ParsedTranslationUpdate update)? onTranslationUpdate;
+
+  /// RN ensureStreamAlive: while a send waits for its echo the keepalive
+  /// ping is skipped (a busy server must not look like a dead stream).
+  bool Function()? hasSendsAwaitingEcho;
 
   ChatConnectionState get state => _state;
   ChatConnectionState _state = ChatConnectionState.offline;
@@ -334,6 +340,7 @@ class XmppClient {
     _keepAliveTimer?.cancel();
     _keepAliveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (_state != ChatConnectionState.online) return;
+      if (hasSendsAwaitingEcho?.call() == true) return;
       final id = _nextId('ping');
       _trySend(
         '<iq type="get" id="$id" to="${xmlEscape(settings.host)}"><ping xmlns="urn:xmpp:ping"/></iq>',
@@ -406,6 +413,16 @@ class XmppClient {
     for (final interceptor
         in List<bool Function(XmlElement message)>.of(messageInterceptors)) {
       if (interceptor(node)) return;
+    }
+    final error = parseMessageError(node);
+    if (error != null) {
+      onMessageError?.call(error);
+      return;
+    }
+    final translationUpdate = parseTranslationUpdate(node);
+    if (translationUpdate != null) {
+      onTranslationUpdate?.call(translationUpdate);
+      return;
     }
     final membership = parseMembershipStanza(node);
     if (membership != null) onMembership?.call(membership);
@@ -562,7 +579,7 @@ class XmppClient {
     bool isReply = false,
     bool showInChannel = false,
     String mainMessage = '',
-    String langSource = 'en',
+    String? langSource = 'en',
   }) async {
     final attrs = <String, String>{
       'roomJID': roomJid,
@@ -582,7 +599,7 @@ class XmppClient {
       '<message to="${xmlEscape(roomJid)}" type="groupchat" id="${xmlEscape(messageId)}">'
       '${_dataElement(attrs)}'
       '<body>${xmlEscape(text)}</body>'
-      '<translate source="${xmlEscape(langSource)}"/>'
+      '${langSource == null ? '' : '<translate source="${xmlEscape(langSource)}"/>'}'
       '</message>',
     );
   }
@@ -643,6 +660,11 @@ class XmppClient {
     final trimmedCaption = caption?.trim() ?? '';
     if (trimmedCaption.isNotEmpty) {
       attrs['caption'] = trimmedCaption;
+    }
+    final sensitive = sensitiveOfUploads(list);
+    if (sensitive != null) {
+      attrs['isSensitive'] = 'true';
+      if (sensitive.isNotEmpty) attrs['sensitiveCategory'] = sensitive;
     }
     final from = _boundJid == null ? '' : ' from="${xmlEscape(_boundJid!)}"';
     _sendRaw(
@@ -847,6 +869,12 @@ class XmppClient {
     }
   }
 
+  /// Drops the socket and reconnects (a send that got no answer for 60 s).
+  void forceReconnect() {
+    if (_manuallyClosed) return;
+    unawaited(_closeTransport().then((_) => _scheduleReconnect()));
+  }
+
   Future<void> disconnect() async {
     _manuallyClosed = true;
     _reconnectTimer?.cancel();
@@ -913,6 +941,18 @@ String buildRoomImageStanza({
       'room_thumbnail="${xmlEscape(thumbnail)}" '
       'room_background="${xmlEscape(background)}" '
       'room="${xmlEscape(roomJid)}"/></iq>';
+}
+
+/// Web sensitiveMedia: null when no upload result is flagged, else the
+/// category of the first flagged one (may be empty).
+String? sensitiveOfUploads(List<Map<String, dynamic>> results) {
+  for (final r in results) {
+    final flag = r['sensitive'];
+    if (flag == true || flag?.toString() == 'true') {
+      return r['sensitiveCategory']?.toString() ?? '';
+    }
+  }
+  return null;
 }
 
 /// Parses the private store `chatjson` value (`{"room@conf": "1712..."}`).

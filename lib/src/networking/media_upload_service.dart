@@ -1,5 +1,41 @@
+import 'dart:convert';
+
 import '../core/chat_component_log.dart';
 import 'api_client.dart';
+
+/// `POST /v2/files/secure` refused the file as explicit content (422
+/// `UPLOAD_BLOCKED_SENSITIVE`). Never retried, never sent through `/v1/files/`.
+class UploadBlockedException implements Exception {
+  const UploadBlockedException();
+  static const String code = 'upload_blocked_sensitive';
+  @override
+  String toString() => code;
+}
+
+/// Reads `data.code`, else `data.error.code`, else `data.errorCode`, else
+/// `data.errors[0].code` of an API error body.
+String? apiErrorCode(String body) {
+  try {
+    final decoded = jsonDecode(body);
+    if (decoded is! Map) return null;
+    final error = decoded['error'];
+    final errors = decoded['errors'];
+    final code = decoded['code'] ??
+        (error is Map ? error['code'] : null) ??
+        decoded['errorCode'] ??
+        (errors is List && errors.isNotEmpty && errors.first is Map
+            ? (errors.first as Map)['code']
+            : null);
+    return code is String && code.isNotEmpty ? code : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+bool isUploadBlocked(Object error) =>
+    error is ApiException &&
+    error.statusCode == 422 &&
+    apiErrorCode(error.body) == 'UPLOAD_BLOCKED_SENSITIVE';
 
 /// Upload endpoints, like web auth.api uploadFile. The secure route is the
 /// chat-scoped one (it needs `chatName`); the legacy route is the fallback
@@ -39,6 +75,7 @@ class MediaUploadService {
         );
         return _firstResult(body);
       } catch (error) {
+        if (isUploadBlocked(error)) throw const UploadBlockedException();
         if (!_canFallBack(error)) rethrow;
         _secureUnavailable = true;
         log(
@@ -61,11 +98,14 @@ class MediaUploadService {
     return _firstResult(body);
   }
 
-  /// Web rethrows 401 (the refresh layer owns it) and 413 (an oversized file
-  /// fails the same way on either route). Anything else falls back.
+  /// Web rethrows 401 (the refresh layer owns it), 413 (an oversized file
+  /// fails the same way on either route) and 422 (a content check refused it;
+  /// the legacy route would bypass it). Anything else falls back.
   bool _canFallBack(Object error) {
     if (error is! ApiException) return false;
-    return error.statusCode != 401 && error.statusCode != 413;
+    return error.statusCode != 401 &&
+        error.statusCode != 413 &&
+        error.statusCode != 422;
   }
 
   Map<String, dynamic> _firstResult(Map<String, dynamic> body) {

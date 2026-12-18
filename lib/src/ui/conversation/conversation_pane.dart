@@ -9,6 +9,7 @@ import '../../models/chat_component_config.dart';
 import '../../models/chat_message.dart';
 import '../../models/chat_room.dart';
 import '../../models/media_attachment.dart';
+import '../../networking/media_upload_service.dart';
 import '../../theme/chat_theme.dart';
 import 'chat_header.dart';
 import 'composer.dart';
@@ -153,6 +154,17 @@ class _ConversationPaneState extends State<ConversationPane> {
 
     try {
       await widget.controller.sendMediaFiles(room.jid, files: accepted);
+    } on UploadBlockedException {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          backgroundColor: Theme.of(context).colorScheme.error,
+          content: Text(
+            '${strings.t('ts.upload.blockedTitle')}\n${strings.t('ts.upload.blocked')}',
+          ),
+        ),
+      );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(

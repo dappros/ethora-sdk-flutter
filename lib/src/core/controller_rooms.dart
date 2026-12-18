@@ -42,7 +42,11 @@ class _RoomsRuntime {
   /// The caller's files (Files panel and room profile share it).
   MyFilesModel? files;
 
+  /// Last `forbidden` join check per room (ms), F12 throttle.
+  final Map<String, int> joinRefusedChecks = <String, int>{};
+
   void reset() {
+    joinRefusedChecks.clear();
     router?.dispose();
     router = null;
     files?.dispose();
@@ -86,11 +90,19 @@ extension ChatControllerRooms on ChatComponentController {
     if (matches.isNotEmpty) _recalculateUnread();
   }
 
-  /// Uploads [file] as the picture of [roomJid] (web: upload, `PATCH` the
-  /// chat's picture, then the XMPP room profile). The REST step is what
-  /// survives a reload, but a failure of it is not fatal: the picture still
-  /// shows for this session. Returns the picture URL.
+  /// Uploads [file] as the picture of [roomJid] and saves it with `PATCH`
+  /// (web F16). Only a saved picture changes the room locally; a failed
+  /// PATCH throws. The legacy XMPP room-image IQ is not sent from the
+  /// profile: ejabberd can answer it with a destroy presence that reads as
+  /// a forced exit. Returns the picture URL.
   Future<String> setRoomPicture(String roomJid, MediaFileInput file) async {
+    final location = await _uploadRoomPicture(roomJid, file);
+    await roomActions.patchRoom(localPart(roomJid), picture: location);
+    _updateRoom(roomJid, (room) => room.copyWith(picture: location));
+    return location;
+  }
+
+  Future<String> _uploadRoomPicture(String roomJid, MediaFileInput file) async {
     final result = await _mediaUploads.uploadFile(
       roomJid: roomJid,
       bytes: file.bytes,
@@ -99,22 +111,30 @@ extension ChatControllerRooms on ChatComponentController {
     );
     final location = result['location']?.toString() ?? '';
     if (location.isEmpty) throw StateError('room_picture_upload_empty');
-    try {
-      await roomActions.patchRoom(localPart(roomJid), picture: location);
-    } catch (e) {
-      _log(ChatLogLevel.warn, ChatLogCategory.rooms,
-          'Room picture was not saved on the server: $e');
-    }
-    _xmpp?.sendRoomImage(roomJid: roomJid, thumbnail: location);
-    _updateRoom(roomJid, (room) => room.copyWith(picture: location));
     return location;
   }
 
-  /// Clears the picture of [roomJid].
+  /// Clears the picture of [roomJid] (REST only, see [setRoomPicture]).
   Future<void> removeRoomPicture(String roomJid) async {
     await roomActions.patchRoom(localPart(roomJid), picture: '');
-    _xmpp?.sendRoomImage(roomJid: roomJid, thumbnail: '');
     _updateRoom(roomJid, (room) => room.copyWith(picture: ''));
+  }
+
+  /// Saves a room's name and description (web F15, `PATCH
+  /// /v1/chats/my/{name}`). Throws on failure, the room is unchanged then.
+  Future<void> updateRoomInfo(
+    String roomJid, {
+    required String title,
+    String? description,
+  }) async {
+    final t = title.trim();
+    if (t.isEmpty) throw ArgumentError('title');
+    final d = description?.trim();
+    await roomActions.patchRoom(localPart(roomJid), title: t, description: d);
+    _updateRoom(
+      roomJid,
+      (room) => room.copyWith(title: t, description: d),
+    );
   }
 
   /// Room list changes that happen outside a UI action (kicked, left...).
@@ -169,8 +189,13 @@ extension ChatControllerRooms on ChatComponentController {
   }
 
   void _handleRoomPresence(ParsedPresence presence) {
-    // My own join echo (status 110) says what I may do in the room.
-    if (!presence.unavailable && presence.statusCodes.contains('110')) {
+    if (presence.errorCondition == 'forbidden') {
+      unawaited(_checkRoomJoinRefused(presence.roomJid));
+      return;
+    }
+    if (presence.errorCondition != null) return;
+    // My own join echo (status 110 or my nick) says what I may do in the room.
+    if (!presence.unavailable && presence.isOwn(_myLocal)) {
       final role = roleFromAffiliation(presence.affiliation);
       final held = _roomByJid(presence.roomJid);
       if (role.isNotEmpty && held != null && held.role != role) {
@@ -178,15 +203,69 @@ extension ChatControllerRooms on ChatComponentController {
       }
       return;
     }
-    if (!presence.isKicked) return;
+    if (!presence.isForcedExit(myLocal: _myLocal)) return;
     final room = _roomByJid(presence.roomJid);
     if (room == null) return;
-    _removeRoomLocally(presence.roomJid);
+    _dropRemovedRoom(room);
+    unawaited(_reconcileRoomsAfterRemoval(presence.roomJid));
+  }
+
+  /// Takes a room I was removed from out of the list and, if it was open,
+  /// opens the first other room.
+  void _dropRemovedRoom(ChatRoom room) {
+    final wasSelected = state.value.selectedRoomJid == room.jid;
+    _removeRoomLocally(room.jid);
     _rooms.events.add(ChatRoomEvent(
       ChatRoomEventType.kicked,
-      presence.roomJid,
+      room.jid,
       title: room.title,
     ));
+    final next = state.value.rooms.firstOrNull;
+    if (wasSelected && next != null && config.disableRooms != true) {
+      unawaited(selectRoom(next.jid));
+    }
+  }
+
+  /// After a forced exit: re-read `/chats/my` and add rooms the list misses,
+  /// never the removed one, without a join presence. A failure never brings
+  /// the room back.
+  Future<void> _reconcileRoomsAfterRemoval(String removedJid) async {
+    try {
+      final fresh = await _roomsService.getRooms();
+      if (_disposed) return;
+      final known = state.value.rooms.map((r) => r.jid).toSet();
+      final add = fresh
+          .where((r) => r.jid != removedJid && !known.contains(r.jid))
+          .toList();
+      if (add.isEmpty) return;
+      state.value =
+          state.value.copyWith(rooms: <ChatRoom>[...state.value.rooms, ...add]);
+    } catch (e) {
+      _log(ChatLogLevel.warn, ChatLogCategory.rooms,
+          'Room list refresh after removal failed: $e');
+    }
+  }
+
+  /// Web roomJoinRefused (F12): a join answered `forbidden` may mean I was
+  /// removed while offline. At most one check per room per 60 s.
+  Future<void> _checkRoomJoinRefused(String roomJid) async {
+    final room = _roomByJid(roomJid);
+    if (room == null || (state.value.user?.token ?? '').isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final last = _rooms.joinRefusedChecks[roomJid] ?? 0;
+    if (now - last < 60000) return;
+    _rooms.joinRefusedChecks[roomJid] = now;
+    List<ChatRoom> fresh;
+    try {
+      fresh = await _roomsService.getRooms();
+    } catch (_) {
+      return;
+    }
+    if (_disposed) return;
+    final name = localPart(roomJid).toLowerCase();
+    if (fresh.any((r) => localPart(r.jid).toLowerCase() == name)) return;
+    final current = _roomByJid(roomJid);
+    if (current != null) _dropRemovedRoom(current);
   }
 
   /// `chat-meta-updated`: re-reads one room and applies title, description,
@@ -471,7 +550,10 @@ extension ChatControllerRooms on ChatComponentController {
     // The room exists now, which is what an upload scoped to it needs. A
     // failed picture must not undo the room.
     try {
-      await setRoomPicture(room.jid, avatar);
+      final location = await _uploadRoomPicture(room.jid, avatar);
+      _xmpp?.sendRoomImage(roomJid: room.jid, thumbnail: location);
+      _updateRoom(room.jid, (r) => r.copyWith(picture: location));
+      await roomActions.patchRoom(localPart(room.jid), picture: location);
     } catch (e) {
       _log(ChatLogLevel.warn, ChatLogCategory.rooms,
           'Room picture upload failed: $e');

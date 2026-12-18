@@ -165,7 +165,7 @@ class FakeXmppClient extends XmppClient {
     bool isReply = false,
     bool showInChannel = false,
     String mainMessage = '',
-    String langSource = 'en',
+    String? langSource = 'en',
   }) async {
     sentTextIds.add(messageId);
     sentTexts.add(<String, Object?>{

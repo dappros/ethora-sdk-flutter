@@ -20,10 +20,26 @@ class ChatMessageSentEvent {
   final DateTime sentAt;
 }
 
+/// A send that will not go through on its own (web `onMessageFailed`):
+/// timed out, rejected by the server, or an upload refused as sensitive
+/// (`error == 'upload_blocked_sensitive'`).
+class ChatMessageFailedEvent {
+  const ChatMessageFailedEvent({
+    required this.roomJid,
+    required this.messageId,
+    required this.error,
+  });
+
+  final String roomJid;
+  final String messageId;
+  final String error;
+}
+
 class ChatEventHandlers {
-  const ChatEventHandlers({this.onMessageSent});
+  const ChatEventHandlers({this.onMessageSent, this.onMessageFailed});
 
   final OnMessageSent? onMessageSent;
+  final void Function(ChatMessageFailedEvent event)? onMessageFailed;
 }
 
 class NotificationOffset {

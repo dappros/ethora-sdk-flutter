@@ -15,6 +15,12 @@ extension ChatControllerMessaging on ChatComponentController {
     return toBaseLanguage(raw);
   }
 
+  /// T5: `<translate source>` (and `langSource` on the optimistic bubble)
+  /// only when translation is on; otherwise the server neither translates
+  /// nor stores translations for this message.
+  String? get _outgoingLangSource =>
+      config.translates?.enabled == true ? (_langSource ?? 'en') : null;
+
   ChatStrings get _uiStrings => ChatStrings.resolve(
         state.value.user?.appLanguage ?? config.i18n?.locale,
         config.i18n?.strings,
@@ -288,6 +294,70 @@ extension ChatControllerMessaging on ChatComponentController {
     );
     xmpp.onReceipt = _handleReceipt;
     xmpp.onDisplayed = _handleDisplayed;
+    xmpp.onMessageError = _handleMessageError;
+  }
+
+  /// Web confirmDuplicateDelivered / RN rejectPendingSend: a server answer
+  /// to one of our sends, matched by its id in the room it came from.
+  void _handleMessageError(ParsedMessageError error) {
+    var roomJid = error.roomJid;
+    var message = messageById(roomJid, error.id);
+    if (message == null && error.peerSuspended) {
+      for (final entry in state.value.messagesByRoom.entries) {
+        final hit = messageById(entry.key, error.id);
+        if (hit != null) {
+          roomJid = entry.key;
+          message = hit;
+          break;
+        }
+      }
+    }
+    if (message == null) return;
+    if (error.peerSuspended) {
+      _onPeerSuspendedBounce(roomJid, message);
+      return;
+    }
+    if (error.isDuplicate) {
+      _log(ChatLogLevel.info, ChatLogCategory.messages,
+          'message_error duplicate_confirmed id=${error.id} room=$roomJid');
+      final id = message.xmppId ?? message.id;
+      _forgetSend(id);
+      _pendingHeap.removeWhere((item) => item.messageId == id);
+      _clearPendingSendState(id);
+      _updateMessage(roomJid, error.id, (m) {
+        return m.copyWith(pending: false, failed: false, clearFailedReason: true);
+      });
+      _recalculateUnread();
+      final confirmed = messageById(roomJid, error.id);
+      if (confirmed != null) unawaited(_deliverOnMessageSent(confirmed));
+      return;
+    }
+    if (message.pending && !message.failed) {
+      _failSend(
+        message.xmppId ?? message.id,
+        roomJid,
+        messageRejectionReason(error),
+      );
+    }
+  }
+
+  /// A send bounced because the recipient is suspended: undelivered for
+  /// good (no Retry).
+  void _onPeerSuspendedBounce(String roomJid, ChatMessage message) {
+    final id = message.xmppId ?? message.id;
+    _forgetSend(id);
+    _pendingHeap.removeWhere((item) => item.messageId == id);
+    _clearPendingSendState(id);
+    _updateMessage(
+      roomJid,
+      id,
+      (m) => m.copyWith(
+        pending: false,
+        failed: true,
+        failedReason: 'peer-suspended',
+      ),
+    );
+    _recalculateUnread();
   }
 
   void _handleReceipt(ParsedReceipt receipt) {

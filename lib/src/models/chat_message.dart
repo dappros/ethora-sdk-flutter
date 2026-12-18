@@ -45,6 +45,9 @@ class ChatMessage {
     this.attachments = const <Map<String, String>>[],
     this.data = const <String, String>{},
     this.receivedBy = const <String, int>{},
+    this.failedReason,
+    this.translationPending = false,
+    this.translationPendingSince,
   });
 
   /// Archive id (MAM `<result id>` or `<stanza-id id>`), falling back to the
@@ -92,6 +95,16 @@ class ChatMessage {
   /// Mirrors web `message.receivedBy`.
   final Map<String, int> receivedBy;
 
+  /// Why a send failed (`peer-suspended`, `Server rejected ...`), session only.
+  final String? failedReason;
+
+  /// The server marked the message `<translation-pending/>` (async mode) or
+  /// an on-demand request is running. Session only, never persisted.
+  final bool translationPending;
+
+  /// When the pending mark was set (epoch ms), session only.
+  final int? translationPendingSince;
+
   ChatMessage copyWith({
     String? id,
     String? roomJid,
@@ -118,6 +131,11 @@ class ChatMessage {
     List<Map<String, String>>? attachments,
     Map<String, String>? data,
     Map<String, int>? receivedBy,
+    String? failedReason,
+    bool clearFailedReason = false,
+    bool? translationPending,
+    int? translationPendingSince,
+    bool clearTranslationPendingSince = false,
   }) {
     return ChatMessage(
       id: id ?? this.id,
@@ -145,6 +163,12 @@ class ChatMessage {
       attachments: attachments ?? this.attachments,
       data: data ?? this.data,
       receivedBy: receivedBy ?? this.receivedBy,
+      failedReason:
+          clearFailedReason ? null : (failedReason ?? this.failedReason),
+      translationPending: translationPending ?? this.translationPending,
+      translationPendingSince: clearTranslationPendingSince
+          ? null
+          : (translationPendingSince ?? this.translationPendingSince),
     );
   }
 }

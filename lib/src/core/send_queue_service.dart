@@ -61,6 +61,15 @@ class SendQueueService {
     _pump();
   }
 
+  /// Drops a queued (not yet running) entry, e.g. a send that failed for
+  /// good, so it is not replayed silently later.
+  void remove(String id) {
+    final entry = _queuedById.remove(id);
+    if (entry == null) return;
+    _queue.remove(entry);
+    if (!entry.completer.isCompleted) entry.completer.complete(false);
+  }
+
   void clear() {
     while (_queue.isNotEmpty) {
       final entry = _queue.removeFirst();
@@ -118,4 +127,26 @@ class SendQueueService {
       }
     }();
   }
+}
+
+/// RN useSendMessage watchdog constants (D2).
+const Duration kAwaitingEchoMaxAge = Duration(seconds: 60);
+
+enum TextWatchdogStep { extend, failOffline, failTimeout, resend }
+
+/// One 10 s tick of a pending text send (RN 260c109): offline extends once
+/// then fails, 60 s without an echo fails, otherwise resend with the same id
+/// (server dedup answers `<conflict/>` if it already has it).
+TextWatchdogStep textWatchdogStep({
+  required bool online,
+  required bool extended,
+  required int ageMs,
+}) {
+  if (!online) {
+    return extended ? TextWatchdogStep.failOffline : TextWatchdogStep.extend;
+  }
+  if (ageMs >= kAwaitingEchoMaxAge.inMilliseconds) {
+    return TextWatchdogStep.failTimeout;
+  }
+  return TextWatchdogStep.resend;
 }
