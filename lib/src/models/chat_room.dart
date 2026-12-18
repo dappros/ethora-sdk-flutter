@@ -5,6 +5,7 @@ class ChatRoomMember {
     this.xmppUsername = '',
     this.firstName = '',
     this.lastName = '',
+    this.profileImage = '',
   });
 
   /// Mongo user id (`_id`), used by the search sender filter.
@@ -12,6 +13,7 @@ class ChatRoomMember {
   final String xmppUsername;
   final String firstName;
   final String lastName;
+  final String profileImage;
 
   String get displayName {
     final name = '$firstName $lastName'.trim();
@@ -24,6 +26,7 @@ class ChatRoomMember {
       xmppUsername: member['xmppUsername']?.toString() ?? '',
       firstName: member['firstName']?.toString() ?? '',
       lastName: member['lastName']?.toString() ?? '',
+      profileImage: member['profileImage']?.toString() ?? '',
     );
   }
 }
@@ -48,6 +51,7 @@ class ChatRoom {
     this.picture,
     this.e2ee = false,
     this.role = '',
+    this.removable = false,
   });
 
   final String jid;
@@ -81,6 +85,10 @@ class ChatRoom {
   /// admin), `participant` (member) or empty while unknown (web `room.role`).
   final String role;
 
+  /// For `config.defaultRooms` entries: the user may leave this app room
+  /// (web ConfigRoom.removable). Ignored for rooms from the API.
+  final bool removable;
+
   /// True when I may add and remove members and edit the room.
   bool get canManage => role == 'moderator';
 
@@ -108,6 +116,7 @@ class ChatRoom {
     String? picture,
     bool? e2ee,
     String? role,
+    bool? removable,
   }) {
     return ChatRoom(
       jid: jid ?? this.jid,
@@ -128,6 +137,7 @@ class ChatRoom {
       picture: picture ?? this.picture,
       e2ee: e2ee ?? this.e2ee,
       role: role ?? this.role,
+      removable: removable ?? this.removable,
     );
   }
 

@@ -39,6 +39,29 @@ class ParsedEdit extends ParsedStanza {
   final bool translationPending;
 }
 
+/// A live moderation notice: a bodiless message whose `<moderation>` names
+/// its targets by `stanza-id`, `origin-id` or `user`.
+class ParsedModerationNotice extends ParsedStanza {
+  const ParsedModerationNotice({
+    required this.roomJid,
+    required this.action,
+    this.category,
+    this.by,
+    this.stanzaId,
+    this.originId,
+    this.user,
+    this.maskName = false,
+  });
+  final String roomJid;
+  final String action;
+  final String? category;
+  final String? by;
+  final String? stanzaId;
+  final String? originId;
+  final String? user;
+  final bool maskName;
+}
+
 class ParsedDelete extends ParsedStanza {
   const ParsedDelete({required this.roomJid, required this.targetId});
   final String roomJid;
@@ -104,6 +127,7 @@ class ParsedDisplayed extends ParsedStanza {
 
 const _nsMam = 'urn:xmpp:mam:2';
 const String kTranslateNs = 'ethora:translate';
+const String kModerationNs = 'urn:ethora:moderation';
 const String kStanzasNs = 'urn:ietf:params:xml:ns:xmpp-stanzas';
 const _nsChatStates = 'http://jabber.org/protocol/chatstates';
 const _nsReceipts = 'urn:xmpp:receipts';
@@ -284,7 +308,30 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
 
   final deleted = childOf(full, 'deleted') != null;
   final body = childOf(full, 'body')?.innerText;
-  if ((body == null || body.trim().isEmpty) && !deleted) return null;
+  final moderationEl = childOf(full, 'moderation', xmlns: kModerationNs);
+  final bodyEmpty = body == null || body.trim().isEmpty;
+  if (moderationEl != null && bodyEmpty) {
+    String? a(String n) {
+      final v = moderationEl.getAttribute(n);
+      return v == null || v.isEmpty ? null : v;
+    }
+    if (a('stanza-id') != null || a('origin-id') != null || a('user') != null) {
+      // A notice; an archived copy of one only held a place in the log.
+      if (result != null) return null;
+      return ParsedModerationNotice(
+        roomJid: roomJid,
+        action: (a('action') ?? '').toLowerCase(),
+        category: a('category'),
+        by: a('by'),
+        stanzaId: a('stanza-id'),
+        originId: a('origin-id'),
+        user: a('user'),
+        maskName: a('mask-name') == 'true',
+      );
+    }
+  }
+  // A moderated message keeps its place even without a body.
+  if (bodyEmpty && !deleted && moderationEl == null) return null;
 
   final attrs = <String, String>{
     for (final a in data?.attributes ?? const <XmlAttribute>[])
@@ -346,10 +393,12 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
         (attrs['isReply'] != 'true' && (attrs['mainMessage'] ?? '').isEmpty),
     mainMessage:
         (attrs['mainMessage'] ?? '').isEmpty ? null : attrs['mainMessage'],
-    isDeleted: deleted,
+    isDeleted: deleted || _moderationOf(moderationEl)?.action == 'deleted',
     isHistory: delay != null || result != null,
     langSource: childOf(full, 'translate')?.getAttribute('source'),
     translations: translations ?? const <String, String>{},
+    moderation: _moderationOf(moderationEl),
+    senderMasked: _maskedSender(attrs),
     translationPending: translationPending,
     translationPendingSince:
         translationPending ? DateTime.now().millisecondsSinceEpoch : null,
@@ -357,6 +406,30 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
     data: attrs,
   );
   return ParsedChatMessage(message, queryId: queryId);
+}
+
+ChatModeration? _moderationOf(XmlElement? el) {
+  if (el == null) return null;
+  final raw = (el.getAttribute('action') ?? '').trim().toLowerCase();
+  final action = switch (raw) {
+    'blur' || 'blurred' => 'blur',
+    'hide' || 'hidden' => 'hidden',
+    'delete' || 'deleted' => 'deleted',
+    _ => null,
+  };
+  if (action == null) return null;
+  return ChatModeration(
+    action: action,
+    category: el.getAttribute('category'),
+    by: el.getAttribute('by'),
+  );
+}
+
+bool _maskedSender(Map<String, String> attrs) {
+  String n(String? v) => (v ?? '').trim().toLowerCase();
+  return (n(attrs['senderFirstName']) == 'suspended' &&
+          n(attrs['senderLastName']) == 'account') ||
+      n(attrs['fullName']) == 'suspended account';
 }
 
 /// Web `parseTranslationsValue`: `{"translates":[{translatedText, language,

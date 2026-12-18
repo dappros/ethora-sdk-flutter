@@ -14,6 +14,7 @@ import 'rooms/room_info_sheet.dart';
 import 'rooms/room_list_view.dart';
 import 'search/message_search_page.dart';
 import 'settings/chat_settings_screen.dart';
+import 'account_blocked_notice.dart';
 
 /// Width from which the room list and the open chat sit side by side.
 const double kChatSplitBreakpoint = 720;
@@ -128,6 +129,18 @@ class _ChatComponentState extends State<ChatComponent> {
     ChatStrings strings,
     ChatTheme theme,
   ) {
+    final blocked = state.accountBlocked;
+    if (blocked != null) {
+      final c = widget.config;
+      final ownLoginForm = c.defaultLogin == true &&
+          c.customLogin?.enabled != true &&
+          c.jwtLogin?.enabled != true &&
+          c.userLogin?.enabled != true;
+      return AccountBlockedNotice(
+        info: blocked,
+        onSignOut: ownLoginForm ? widget.controller.logout : null,
+      );
+    }
     if (state.isLoading && !state.isInitialized) {
       return const Center(child: CircularProgressIndicator());
     }

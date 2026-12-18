@@ -31,6 +31,8 @@ class CallHeaderButtons extends StatelessWidget {
         !isCallRoomTypeAllowed(room.type, cfg.allowedRoomTypes)) {
       return const SizedBox.shrink();
     }
+    // A suspended peer can't be called.
+    if (controller.isPeerSuspendedRoom(room)) return const SizedBox.shrink();
     final calls = controller.calls;
     final scope = ChatUiScope.of(context);
     final strings = scope.strings;

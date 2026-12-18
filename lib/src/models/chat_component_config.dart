@@ -1,3 +1,4 @@
+import '../core/trust_safety.dart' show AccountBlockedInfo;
 import '../push/push_token_type.dart';
 import 'chat_room.dart';
 import 'chat_user.dart';
@@ -139,6 +140,10 @@ class ChatComponentConfig {
     this.videoCalls,
     this.e2ee,
     this.filesTab,
+    this.features,
+    this.disableUserBlock,
+    this.disableSuspendedPeers,
+    this.onAccountBlocked,
   });
 
   final String? appId;
@@ -249,6 +254,23 @@ class ChatComponentConfig {
   /// it again if the backend has no `/v2/files`.
   final FilesTabConfig? filesTab;
 
+  /// Opt-in features (web `features`).
+  final ChatFeaturesConfig? features;
+
+  /// Always hides blocking, even with `features.userBlock`.
+  final bool? disableUserBlock;
+
+  /// Turns off suspended badges, notices and `suspended-status` lookups.
+  final bool? disableSuspendedPeers;
+
+  /// Called once when the API reports the signed-in account as suspended or
+  /// archived. The chat then shows a notice instead of its content.
+  final void Function(AccountBlockedInfo info)? onAccountBlocked;
+
+  /// Web `features.userBlock && !disableUserBlock`.
+  bool get userBlockEnabled =>
+      features?.userBlock == true && disableUserBlock != true;
+
   String get normalizedBaseUrl {
     final raw = (baseUrl ?? 'https://api.chat.ethora.com').trim();
     if (raw.endsWith('/v1')) {
@@ -259,6 +281,15 @@ class ChatComponentConfig {
     }
     return raw.endsWith('/') ? '${raw}v1' : '$raw/v1';
   }
+}
+
+/// Web `features`.
+class ChatFeaturesConfig {
+  const ChatFeaturesConfig({this.userBlock = false});
+
+  /// "Block user" in 1:1 chats, `/v1/chats/blocked` and hiding of blocked
+  /// users' chats and messages.
+  final bool userBlock;
 }
 
 /// Web config.attachments: how many files one message may carry (default 10,

@@ -122,9 +122,9 @@ class _RoomListViewState extends State<RoomListView> {
         category: result.category,
         text: result.text,
       );
-      if (mounted) showChatSnack(context, strings.t('rooms.reportSent'));
+      if (mounted) showChatSnack(context, strings.t('toast.reportSent'));
     } catch (_) {
-      if (mounted) showChatSnack(context, strings.t('rooms.reportFailed'));
+      if (mounted) showChatSnack(context, strings.t('toast.reportFailed'));
     }
   }
 
@@ -189,19 +189,21 @@ class _RoomListViewState extends State<RoomListView> {
                     strings.t(room.muted ? 'action.unmute' : 'action.mute')),
                 onTap: () => Navigator.of(sheetContext).pop('mute'),
               ),
-              ListTile(
-                leading: Icon(Icons.flag_outlined, color: theme.icons),
-                title: Text(strings.t('action.report')),
-                onTap: () => Navigator.of(sheetContext).pop('report'),
-              ),
-              ListTile(
-                leading: Icon(Icons.logout_rounded, color: theme.danger),
-                title: Text(
-                  strings.t('action.leave'),
-                  style: TextStyle(color: theme.danger),
+              if (widget.controller.canReportRoom(room))
+                ListTile(
+                  leading: Icon(Icons.flag_outlined, color: theme.icons),
+                  title: Text(strings.t('action.report')),
+                  onTap: () => Navigator.of(sheetContext).pop('report'),
                 ),
-                onTap: () => Navigator.of(sheetContext).pop('leave'),
-              ),
+              if (widget.controller.canLeaveRoom(room))
+                ListTile(
+                  leading: Icon(Icons.logout_rounded, color: theme.danger),
+                  title: Text(
+                    strings.t('action.leave'),
+                    style: TextStyle(color: theme.danger),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('leave'),
+                ),
             ],
           ),
         );
@@ -353,9 +355,13 @@ class _RoomListViewState extends State<RoomListView> {
               ),
             ),
             Expanded(
-              child: ValueListenableBuilder<ChatComponentState>(
-                valueListenable: widget.controller.state,
-                builder: (context, state, _) => _list(context, state),
+              child: ListenableBuilder(
+                listenable: widget.controller.trustSafety,
+                builder: (context, _) =>
+                    ValueListenableBuilder<ChatComponentState>(
+                  valueListenable: widget.controller.state,
+                  builder: (context, state, _) => _list(context, state),
+                ),
               ),
             ),
           ],
@@ -369,7 +375,12 @@ class _RoomListViewState extends State<RoomListView> {
     final strings = context.chatStrings;
     final term = _search.text.trim();
     final needle = term.toLowerCase();
+    final c = widget.controller;
     final rooms = _sorted(state).where((room) {
+      // Private chats with a blocked user are hidden.
+      if (c.userBlockEnabled && c.trustSafety.isBlocked(c.privatePeerOf(room))) {
+        return false;
+      }
       if (needle.isEmpty) return true;
       final title =
           roomDisplayTitle(room, overrides: _titleOverrides).toLowerCase();
@@ -419,6 +430,10 @@ class _RoomListViewState extends State<RoomListView> {
                 onMute: () => _toggleMute(room),
                 onReport: () => _report(room),
                 onLeave: () => _leave(room),
+                canReport: c.canReportRoom(room),
+                canLeave: c.canLeaveRoom(room),
+                suspended: c.isPeerSuspendedRoom(room),
+                avatarUrl: room.picture ?? c.peerAvatarOf(room),
               );
             },
             childCount: rooms.length,
@@ -467,6 +482,14 @@ class _RoomListViewState extends State<RoomListView> {
   ) {
     final m = _lastMessage(state, room);
     if (m == null) return null;
+    final moderation = m.moderation?.action;
+    final personal = const <String>{'pii', 'phi'}.contains(m.moderation?.category);
+    if (moderation == 'hidden') return strings.t('ts.message.hidden');
+    if (moderation == 'blur') {
+      return strings.t(personal
+          ? 'ts.message.blurredPersonalShort'
+          : 'ts.message.blurredShort');
+    }
     if (m.isDeleted) return strings.t('message.deleted');
     if (m.isMedia) return mediaLabel(m, strings);
     final text = m.text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -492,8 +515,20 @@ class _RoomTile extends StatelessWidget {
     required this.onMute,
     required this.onReport,
     required this.onLeave,
+    this.canReport = true,
+    this.canLeave = true,
+    this.suspended = false,
+    this.avatarUrl,
   });
 
+  final bool canReport;
+  final bool canLeave;
+
+  /// The peer of this 1:1 room is suspended.
+  final bool suspended;
+
+  /// Room picture, else the 1:1 peer's photo.
+  final String? avatarUrl;
   final ChatRoom room;
   final String title;
   final String? preview;
@@ -537,11 +572,14 @@ class _RoomTile extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           child: Row(
             children: [
-              RoomAvatar(
-                name: title,
-                url: room.picture,
-                fileToken: fileToken,
-                size: 46,
+              Opacity(
+                opacity: suspended ? 0.5 : 1,
+                child: RoomAvatar(
+                  name: title,
+                  url: avatarUrl,
+                  fileToken: fileToken,
+                  size: 46,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -567,6 +605,12 @@ class _RoomTile extends StatelessWidget {
                           const Padding(
                             padding: EdgeInsets.only(left: 4),
                             child: RoomLockBadge(),
+                          ),
+                        if (suspended)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: SuspendedBadge(
+                                label: strings.t('peer.suspended.badge')),
                           ),
                         if (lastAt > 0)
                           Padding(
@@ -647,6 +691,7 @@ class _RoomTile extends StatelessWidget {
             onMute();
           },
         ),
+        if (canReport)
         SwipeAction(
           key: ValueKey('room-action-report-${localPartOf(room.jid)}'),
           icon: Icons.flag_outlined,
@@ -657,6 +702,7 @@ class _RoomTile extends StatelessWidget {
             onReport();
           },
         ),
+        if (canLeave)
         SwipeAction(
           key: ValueKey('room-action-leave-${localPartOf(room.jid)}'),
           icon: Icons.logout_rounded,

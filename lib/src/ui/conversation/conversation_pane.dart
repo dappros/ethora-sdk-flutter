@@ -234,6 +234,8 @@ class _ConversationPaneState extends State<ConversationPane> {
             onBack: widget.onBack,
             onTitleTap: widget.onTitleTap,
             actions: widget.headerActions,
+            avatarUrl:
+                room == null ? null : widget.controller.peerAvatarOf(room),
           ),
         if ((state.errorMessage ?? '').isNotEmpty)
           Container(
@@ -292,7 +294,14 @@ class _ConversationPaneState extends State<ConversationPane> {
         ),
         if (widget.beforeComposer != null) widget.beforeComposer!,
         if (room != null)
-          ChatComposer(
+          ListenableBuilder(
+            listenable: widget.controller.trustSafety,
+            builder: (context, child) =>
+                widget.controller.isPeerSuspendedRoom(room)
+                    ? SuspendedPeerNotice(
+                        text: ui.strings.t('peer.suspended.notice'))
+                    : child!,
+            child: ChatComposer(
             textController: _text,
             onAttach: widget.config.disableMedia == true ? null : _pickAndSend,
             onTyping: (typing) => widget.controller.setTyping(room.jid, typing),
@@ -306,6 +315,7 @@ class _ConversationPaneState extends State<ConversationPane> {
                 widget.controller.sendText(room.jid, text);
               }
             },
+          ),
           ),
       ],
     );
@@ -364,6 +374,31 @@ class _EmptyRoom extends StatelessWidget {
               style: TextStyle(color: ui.theme.textSecondary),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Replaces the composer in a 1:1 chat whose peer is suspended.
+class SuspendedPeerNotice extends StatelessWidget {
+  const SuspendedPeerNotice({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = ChatUiScope.of(context).theme;
+    return SafeArea(
+      top: false,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(14),
+        color: theme.bgSubtle,
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          style: TextStyle(color: theme.textSecondary),
         ),
       ),
     );

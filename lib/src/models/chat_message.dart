@@ -18,6 +18,20 @@ class ChatReaction {
   final String? ts;
 }
 
+/// A message's own moderation state (`<moderation xmlns="urn:ethora:moderation">`).
+class ChatModeration {
+  const ChatModeration({required this.action, this.category, this.by});
+
+  /// `blur`, `hidden` or `deleted`.
+  final String action;
+
+  /// `toxicity`, `pii`, `phi`, `suspension`, ...
+  final String? category;
+
+  /// `auto` or `moderator`.
+  final String? by;
+}
+
 class ChatMessage {
   const ChatMessage({
     required this.id,
@@ -48,6 +62,8 @@ class ChatMessage {
     this.failedReason,
     this.translationPending = false,
     this.translationPendingSince,
+    this.moderation,
+    this.senderMasked = false,
   });
 
   /// Archive id (MAM `<result id>` or `<stanza-id id>`), falling back to the
@@ -105,6 +121,12 @@ class ChatMessage {
   /// When the pending mark was set (epoch ms), session only.
   final int? translationPendingSince;
 
+  /// Moderation state of this message, null when none.
+  final ChatModeration? moderation;
+
+  /// The sender's account was suspended: shown as "Suspended account".
+  final bool senderMasked;
+
   ChatMessage copyWith({
     String? id,
     String? roomJid,
@@ -136,6 +158,9 @@ class ChatMessage {
     bool? translationPending,
     int? translationPendingSince,
     bool clearTranslationPendingSince = false,
+    ChatModeration? moderation,
+    bool clearModeration = false,
+    bool? senderMasked,
   }) {
     return ChatMessage(
       id: id ?? this.id,
@@ -169,6 +194,8 @@ class ChatMessage {
       translationPendingSince: clearTranslationPendingSince
           ? null
           : (translationPendingSince ?? this.translationPendingSince),
+      moderation: clearModeration ? null : (moderation ?? this.moderation),
+      senderMasked: senderMasked ?? this.senderMasked,
     );
   }
 }

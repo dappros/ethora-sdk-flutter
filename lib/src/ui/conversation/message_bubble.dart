@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/chat_component_controller.dart';
 import '../../core/emoji.dart';
@@ -13,6 +14,9 @@ import '../../models/chat_message.dart';
 import '../../models/media_attachment.dart';
 import '../../theme/chat_theme.dart';
 import '../media/message_attachments.dart';
+import '../media/sensitive_media.dart';
+import '../rooms/room_ui.dart' show SuspendedBadge;
+import 'linkified_text.dart';
 import 'message_menu.dart';
 import 'ui_helpers.dart';
 
@@ -67,6 +71,9 @@ class _MessageBubbleViewState extends State<MessageBubbleView> {
   int _pendingTimerFor = 0;
   Timer? _dwell;
   OnDemandTicket? _ticket;
+
+  /// The reader expanded a blurred (moderated) message.
+  bool _blurOpen = false;
 
   ChatMessage get message => widget.message;
 
@@ -270,13 +277,34 @@ class _MessageBubbleViewState extends State<MessageBubbleView> {
           if (!isMine)
             Padding(
               padding: const EdgeInsets.only(bottom: 3),
-              child: Text(
-                message.user.displayName,
-                style: TextStyle(
-                  color: theme.primaryText,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 12,
-                ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      message.senderMasked
+                          ? strings.t('user.suspendedAccount')
+                          : message.user.displayName,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: message.senderMasked
+                            ? theme.textMuted
+                            : theme.primaryText,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  if (!message.senderMasked &&
+                      widget.config.disableSuspendedPeers != true &&
+                      widget.controller.trustSafety
+                          .isSuspended(message.user.xmppUsername))
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: SuspendedBadge(
+                          label: strings.t('peer.suspended.badge')),
+                    ),
+                ],
               ),
             ),
           if (quote != null) _buildQuote(theme, quote),
@@ -313,7 +341,14 @@ class _MessageBubbleViewState extends State<MessageBubbleView> {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               if (!isMine) ...[
-                ChatAvatar(user: message.user),
+                message.senderMasked
+                    ? CircleAvatar(
+                        radius: 14,
+                        backgroundColor: theme.bgSubtle,
+                        child: Icon(Icons.person_outline,
+                            size: 16, color: theme.textMuted),
+                      )
+                    : ChatAvatar(user: message.user),
                 const SizedBox(width: 8),
               ],
               Flexible(
@@ -373,14 +408,46 @@ class _MessageBubbleViewState extends State<MessageBubbleView> {
   }
 
   Widget _buildBody(ChatTheme theme, ChatStrings strings) {
+    final moderation = message.moderation?.action;
+    if (moderation == 'hidden') {
+      return _moderationPill(theme, strings.t('ts.message.hidden'));
+    }
+    if (moderation == 'blur' && !_blurOpen) {
+      final personal =
+          const <String>{'pii', 'phi'}.contains(message.moderation?.category);
+      return InkWell(
+        onTap: () => setState(() => _blurOpen = true),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.visibility_off_outlined, size: 16, color: theme.textMuted),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                strings.t(personal
+                    ? 'ts.message.blurredPersonal'
+                    : 'ts.message.blurred'),
+                style: TextStyle(color: theme.textMuted, fontSize: 13),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     if (message.isMedia) {
       final caption = (message.data['caption'] ?? '').trim();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          MessageAttachments(
-            attachments: messageAttachments(message),
+          SensitiveMediaGate(
+            controller: widget.controller,
+            message: message,
+            own: widget.isMine,
             fileToken: widget.fileToken,
+            child: MessageAttachments(
+              attachments: messageAttachments(message),
+              fileToken: widget.fileToken,
+            ),
           ),
           if (caption.isNotEmpty)
             Padding(
@@ -466,13 +533,52 @@ class _MessageBubbleViewState extends State<MessageBubbleView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(text, style: TextStyle(color: theme.text, fontSize: 15)),
+        LinkifiedText(
+          text: text,
+          style: TextStyle(color: theme.text, fontSize: 15),
+          linkColor: theme.primaryText,
+          onTapLink: _openLink,
+        ),
         if (notice != null) notice,
         if (pendingLine != null) pendingLine,
         if (link != null) link,
       ],
     );
   }
+
+  /// A shared chat link opens in place; anything else in the browser.
+  Future<void> _openLink(String url) async {
+    if (await widget.controller.openChatLink(url)) return;
+    final uri = Uri.tryParse(url);
+    if (uri != null) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  Widget _moderationPill(ChatTheme theme, String text) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: theme.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.shield_outlined, size: 14, color: theme.textMuted),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                text,
+                style: TextStyle(
+                  color: theme.textMuted,
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
 
   Widget _linkText(ChatTheme theme, String label, VoidCallback? onTap) {
     return GestureDetector(

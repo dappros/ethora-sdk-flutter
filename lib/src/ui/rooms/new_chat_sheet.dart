@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../networking/room_actions_service.dart' show PeerSuspendedException;
+
 import '../../core/chat_component_controller.dart';
 import '../../core/room_people.dart';
 import '../../i18n/chat_i18n.dart';
@@ -90,6 +92,8 @@ class _NewChatViewState extends State<NewChatView> {
       );
       if (!mounted) return;
       Navigator.of(context).pop(room);
+    } on PeerSuspendedException catch (e) {
+      _fail('peer.suspended.notice', e);
     } catch (e) {
       _fail('toast.failedToCreatePrivateChat', e);
     }

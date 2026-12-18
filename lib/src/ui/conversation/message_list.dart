@@ -250,6 +250,22 @@ class _MessageListViewState extends State<MessageListView> {
         child: _SystemPill(text: log?.label(ui.strings) ?? message.text),
       );
     }
+    if (widget.controller.isBlockedSender(message)) {
+      return KeyedSubtree(
+        key: key,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+          child: Text(
+            ui.strings.t('message.blockedUser'),
+            style: TextStyle(
+              fontSize: 13,
+              fontStyle: FontStyle.italic,
+              color: ui.theme.textMuted,
+            ),
+          ),
+        ),
+      );
+    }
     final isMine = widget.controller.isOwnMessage(message);
     ReceiptState? receipt;
     if (isMine && !message.pending && !message.failed) {

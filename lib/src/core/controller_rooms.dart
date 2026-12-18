@@ -432,6 +432,9 @@ extension ChatControllerRooms on ChatComponentController {
   /// failure the chat stays and the error is rethrown.
   Future<void> leaveRoom(String roomJid) async {
     final room = _roomByJid(roomJid);
+    if (room != null && !canLeaveRoom(room)) {
+      throw StateError('room_not_removable');
+    }
     await roomActions.leaveRoom(localPart(roomJid), _myWireLocal);
     _xmpp?.sendRoomLeave(roomJid);
     _removeRoomLocally(roomJid);
@@ -460,8 +463,14 @@ extension ChatControllerRooms on ChatComponentController {
     String roomJid,
     List<String> xmppUsernames,
   ) async {
-    final results =
-        await roomActions.addMembers(localPart(roomJid), xmppUsernames);
+    final List<Map<String, dynamic>> results;
+    try {
+      results = await roomActions.addMembers(localPart(roomJid), xmppUsernames);
+    } on PeerSuspendedException catch (e) {
+      e.xmppUsernames.forEach(_ts.markSuspended);
+      rethrow;
+    }
+    roomActions.lastSkippedSuspended.forEach(_ts.markSuspended);
     for (final username in xmppUsernames) {
       _xmpp?.sendRoomInvite(roomJid: roomJid, username: localPart(username));
     }
@@ -519,7 +528,13 @@ extension ChatControllerRooms on ChatComponentController {
     String username, {
     bool e2ee = false,
   }) async {
-    final result = await roomActions.createPrivateRoom(username, e2ee: e2ee);
+    final Map<String, dynamic> result;
+    try {
+      result = await roomActions.createPrivateRoom(username, e2ee: e2ee);
+    } on PeerSuspendedException {
+      _ts.markSuspended(username);
+      rethrow;
+    }
     return _adoptRoom(
       _roomFromApiResult(result),
       event: ChatRoomEventType.created,

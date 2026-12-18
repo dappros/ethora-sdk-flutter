@@ -41,6 +41,9 @@ import 'jump_window.dart';
 import 'message_search_session.dart';
 import 'room_events.dart';
 import 'translation.dart';
+import 'trust_safety.dart';
+import 'chat_link.dart';
+import '../networking/trust_safety_service.dart';
 import '../networking/message_search_service.dart';
 import '../networking/room_actions_service.dart';
 import '../networking/files_service.dart';
@@ -53,6 +56,7 @@ part 'controller_auth.dart';
 part 'controller_account.dart';
 part 'controller_push.dart';
 part 'controller_calls.dart';
+part 'controller_safety.dart';
 
 typedef XmppClientFactory = XmppClient Function({
   required XmppSettings settings,
@@ -144,6 +148,7 @@ class ChatComponentController {
     _roomsService = roomsService ??
         RoomsService(apiClient: _apiClient, config: config, log: _emitLog);
     _xmppClientFactory = xmppClientFactory ?? XmppClient.new;
+    _apiClient.onAccountBlocked = _onAccountBlocked;
     _sendQueue.bindConnectivity(
       () => _xmpp?.state == ChatConnectionState.online,
     );
@@ -171,6 +176,14 @@ class ChatComponentController {
       _bufferedTranslations =
       <String, Map<String, (Map<String, String>, int)>>{};
   final OnDemandScheduler _onDemand = OnDemandScheduler();
+  late final TrustSafetyRuntime _ts = TrustSafetyRuntime(
+    service: TrustSafetyService(api: _apiClient),
+    appId: () => _sessionAppId,
+    selfLocal: () => _myLocal,
+    disableSuspendedPeers: config.disableSuspendedPeers == true,
+  );
+  String? _accountBlockedFor;
+  String? _blockedHydratedFor;
   final Map<String, Map<String, (String, Timer)>> _typers =
       <String, Map<String, (String, Timer)>>{};
   final Set<String> _historyInFlight = <String>{};
@@ -313,6 +326,7 @@ class ChatComponentController {
   }
 
   Future<void> _applyLoggedInUser(ChatUser user) async {
+    _resetAccountBlockFor(user);
     await _store.setUser(user);
     if ((user.token ?? '').isNotEmpty) {
       await _store.setToken(user.token!);
@@ -347,6 +361,11 @@ class ChatComponentController {
   Future<void> _initializeRuntime() async {
     final user = state.value.user;
     if (user == null) return;
+    // A suspended or archived account never connects (web accountBlockedGate).
+    if (_apiClient.accountBlocked != null) {
+      state.value = state.value.copyWith(isLoading: false, globalLoading: false);
+      return;
+    }
 
     final xmppUsername =
         user.xmppUsername ?? user.walletAddress ?? user.username;
@@ -400,6 +419,7 @@ class ChatComponentController {
     _wireMessaging(xmpp);
     _wireRoomEvents(xmpp);
     _wireCalls(xmpp);
+    _wireSafety(xmpp);
 
     await xmpp.connect();
     await _awaitXmppAuthRecovery();
@@ -415,6 +435,7 @@ class ChatComponentController {
     }
 
     state.value = state.value.copyWith(rooms: rooms);
+    await _hydrateBlockedUsers();
     final roomJids = _roomJids();
     if (roomJids.isNotEmpty) {
       await xmpp.sendPresenceToRooms(roomJids);
@@ -478,6 +499,7 @@ class ChatComponentController {
     await markRoomViewed(normalized);
     _recalculateUnread();
     _scheduleMarkRead(normalized);
+    watchSuspendedPeers(roomJid: normalized);
   }
 
   String _newMessageId(String prefix) {
@@ -949,6 +971,8 @@ class ChatComponentController {
     _watchdogExtended.clear();
     _bufferedTranslations.clear();
     _onDemand.reset();
+    _ts.reset();
+    _blockedHydratedFor = null;
     for (final room in _typers.values) {
       for (final entry in room.values) {
         entry.$2.cancel();
@@ -1095,6 +1119,18 @@ class ChatComponentController {
     String roomJid,
     Set<String> ids,
     ChatMessage Function(ChatMessage message) update,
+  ) =>
+      _updateMessagesWhere(
+        roomJid,
+        (m) => ids.contains(m.id) || (m.xmppId != null && ids.contains(m.xmppId)),
+        update,
+      );
+
+  /// Like [_updateMessageEverywhere] for every message matching [test].
+  bool _updateMessagesWhere(
+    String roomJid,
+    bool Function(ChatMessage message) test,
+    ChatMessage Function(ChatMessage message) update,
   ) {
     if (_disposed) return false;
     var matched = false;
@@ -1102,7 +1138,7 @@ class ChatComponentController {
       if (list == null) return null;
       var changed = false;
       final next = list.map((m) {
-        if (ids.contains(m.id) || (m.xmppId != null && ids.contains(m.xmppId))) {
+        if (test(m)) {
           changed = true;
           return update(m);
         }
@@ -1238,7 +1274,7 @@ class ChatComponentController {
     final updatedRooms = state.value.rooms.map((room) {
       final messages =
           (state.value.messagesByRoom[room.jid] ?? const <ChatMessage>[])
-              .where((m) => !m.isDeleted)
+              .where((m) => !m.isDeleted && !isBlockedSender(m))
               .toList();
       final unread = _unreadService.computeUnreadForRoom(
         room: room,
@@ -1278,6 +1314,7 @@ class ChatComponentController {
     _push.dispose();
     _xmpp?.disconnect();
     _resetRuntimeState();
+    _ts.dispose();
     _logController.close();
     state.dispose();
   }

@@ -8,6 +8,7 @@ import '../../models/chat_room.dart';
 import '../../networking/room_actions_service.dart';
 import '../../networking/stanza_parser.dart';
 import '../files/chat_files_panel.dart';
+import 'report_room_sheet.dart';
 import 'room_ui.dart';
 
 /// Members shown before "Show more".
@@ -114,6 +115,118 @@ class _RoomInfoViewState extends State<RoomInfoView> {
       }
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _report(ChatRoom room, String title) async {
+    final strings = context.chatStrings;
+    final result = await showReportRoomSheet(context, roomTitle: title);
+    if (result == null || !mounted) return;
+    try {
+      await widget.controller.reportRoom(
+        room.jid,
+        category: result.category,
+        text: result.text,
+      );
+      if (mounted) showChatSnack(context, strings.t('toast.reportSent'));
+    } catch (_) {
+      if (mounted) showChatSnack(context, strings.t('toast.reportFailed'));
+    }
+  }
+
+  Future<void> _block(String peer) async {
+    final strings = context.chatStrings;
+    final ok = await confirmChatAction(
+      context,
+      title: strings.t('modal.block.title'),
+      message: strings.t('modal.block.message'),
+      confirmLabel: strings.t('action.block'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await widget.controller.blockUser(peer);
+      if (mounted) showChatSnack(context, strings.t('toast.blockedSuccess'));
+    } catch (_) {
+      if (mounted) showChatSnack(context, strings.t('toast.blockFailed'));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Web F15: name (max 120) and description (max 2000), PATCH on save.
+  Future<void> _editInfo(ChatRoom room, String title) async {
+    final strings = context.chatStrings;
+    final name = TextEditingController(text: title);
+    final about = TextEditingController(text: room.description ?? '');
+    var saving = false;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setLocal) {
+          return AlertDialog(
+            title: Text(strings.t('action.editProfile')),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: name,
+                  maxLength: 120,
+                  onChanged: (_) => setLocal(() {}),
+                  decoration: InputDecoration(
+                    labelText: strings.t('modal.chatProfile.chatName'),
+                  ),
+                ),
+                TextField(
+                    controller: about,
+                    maxLength: 2000,
+                    maxLines: 4,
+                    minLines: 2,
+                    decoration: InputDecoration(
+                      labelText: strings.t('modal.chatProfile.description'),
+                    ),
+                  ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: Text(strings.t('action.cancel')),
+              ),
+              FilledButton(
+                onPressed: name.text.trim().isEmpty || saving
+                    ? null
+                    : () async {
+                        setLocal(() => saving = true);
+                        try {
+                          await widget.controller.updateRoomInfo(
+                            room.jid,
+                            title: name.text,
+                            description: about.text,
+                          );
+                          if (dialogContext.mounted) {
+                            Navigator.of(dialogContext).pop(true);
+                          }
+                        } catch (_) {
+                          setLocal(() => saving = false);
+                          if (mounted) {
+                            showChatSnack(
+                                context, strings.t('toast.failedToUpdateChat'));
+                          }
+                        }
+                      },
+                child: Text(strings.t('action.save')),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    name.dispose();
+    about.dispose();
+    if (saved == true && mounted) {
+      showChatSnack(context, strings.t('toast.chatInfoUpdated'));
     }
   }
 
@@ -305,6 +418,14 @@ class _RoomInfoViewState extends State<RoomInfoView> {
                         : strings.t('modal.chatProfile.memberCountPlural',
                             {'count': count}),
                   ),
+                  if (widget.controller.canManageRoomInfo(room))
+                    Center(
+                      child: TextButton.icon(
+                        onPressed: _busy ? null : () => _editInfo(room, title),
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                        label: Text(strings.t('action.editProfile')),
+                      ),
+                    ),
                   _SectionTitle(strings.t('modal.chatProfile.aboutSection')),
                   if (description.isNotEmpty && description != 'No description')
                     Padding(
@@ -396,25 +517,48 @@ class _RoomInfoViewState extends State<RoomInfoView> {
                     readOnly: readOnly,
                   ),
                   const SizedBox(height: 8),
-                  ListTile(
-                    enabled: !_busy,
-                    leading: Icon(Icons.logout_rounded, color: theme.danger),
-                    title: Text(
-                      strings.t('action.leave'),
-                      style: TextStyle(color: theme.danger),
-                    ),
-                    onTap: () => _leave(room),
-                  ),
-                  if (canManage)
+                  if (widget.controller.canReportRoom(room))
                     ListTile(
                       enabled: !_busy,
-                      leading: Icon(Icons.delete_outline_rounded,
-                          color: theme.danger),
+                      leading: Icon(Icons.flag_outlined, color: theme.icons),
+                      title: Text(strings.t('action.report')),
+                      onTap: () => _report(room, title),
+                    ),
+                  if (widget.controller.userBlockEnabled &&
+                      widget.controller.privatePeerOf(room) != null)
+                    ListTile(
+                      enabled: !_busy,
+                      leading: Icon(Icons.block_rounded, color: theme.danger),
                       title: Text(
-                        strings.t('action.deleteChat'),
+                        strings.t('action.block'),
                         style: TextStyle(color: theme.danger),
                       ),
-                      onTap: () => _delete(room),
+                      onTap: () =>
+                          _block(widget.controller.privatePeerOf(room)!),
+                    ),
+                  if (widget.controller.canLeaveRoom(room))
+                    ListTile(
+                      enabled: !_busy,
+                      leading: Icon(Icons.logout_rounded, color: theme.danger),
+                      title: Text(
+                        strings.t('action.leave'),
+                        style: TextStyle(color: theme.danger),
+                      ),
+                      onTap: () => _leave(room),
+                    ),
+                  if (canManage)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: theme.danger,
+                          side: BorderSide(color: theme.danger),
+                          minimumSize: const Size.fromHeight(44),
+                        ),
+                        onPressed: _busy ? null : () => _delete(room),
+                        icon: const Icon(Icons.delete_outline_rounded),
+                        label: Text(strings.t('action.deleteChat')),
+                      ),
                     ),
                 ],
               ),

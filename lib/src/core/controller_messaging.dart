@@ -451,6 +451,9 @@ extension ChatControllerMessaging on ChatComponentController {
   /// A send bounced because the recipient is suspended: undelivered for
   /// good (no Retry).
   void _onPeerSuspendedBounce(String roomJid, ChatMessage message) {
+    final room = _roomByJid(roomJid);
+    final peer = room != null ? privatePeerOf(room) : localPart(roomJid);
+    if ((peer ?? '').isNotEmpty) _ts.markSuspended(peer!);
     final id = message.xmppId ?? message.id;
     _forgetSend(id);
     _pendingHeap.removeWhere((item) => item.messageId == id);

@@ -8,6 +8,7 @@ import 'package:xml/xml.dart';
 
 import '../core/chat_component_log.dart';
 import '../core/chat_component_state.dart';
+import '../core/chat_link.dart';
 import '../core/translation.dart';
 import '../models/chat_component_config.dart';
 import '../models/chat_message.dart';
@@ -150,6 +151,7 @@ class XmppClient {
   void Function(ParsedMembership membership)? onMembership;
   void Function(ParsedPresence presence)? onPresence;
   void Function(ParsedMessageError error)? onMessageError;
+  void Function(ParsedModerationNotice notice)? onModeration;
   void Function(ParsedTranslationUpdate update)? onTranslationUpdate;
 
   /// RN ensureStreamAlive: while a send waits for its echo the keepalive
@@ -486,6 +488,8 @@ class XmppClient {
         onDisplayed?.call(parsed);
       case ParsedTyping():
         onTyping?.call(parsed);
+      case ParsedModerationNotice():
+        onModeration?.call(parsed);
     }
   }
 
@@ -881,6 +885,31 @@ class XmppClient {
         transport.send('<close xmlns="$_nsFraming"/>');
       } catch (_) {}
       await transport.close();
+    }
+  }
+
+  /// Web getRoomAccessStanza: disco#info of a room. Never throws.
+  Future<RoomAccess> getRoomAccess(
+    String roomJid, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final id = _nextId('disco-info');
+    try {
+      final iq = await _sendIq(
+        id,
+        '<iq type="get" to="${xmlEscape(roomJid)}" id="$id">'
+        '<query xmlns="http://jabber.org/protocol/disco#info"/></iq>',
+        timeout: timeout,
+      );
+      final query = childOf(iq, 'query');
+      return roomAccessFromFeatures(<String>[
+        for (final f in query?.childElements ?? const <XmlElement>[])
+          if (f.name.local == 'feature') f.getAttribute('var') ?? '',
+      ]);
+    } on XmppIqError catch (e) {
+      return roomAccessFromError(e.condition);
+    } catch (_) {
+      return RoomAccess.unknown;
     }
   }
 
