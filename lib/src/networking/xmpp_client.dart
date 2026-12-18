@@ -703,15 +703,24 @@ class XmppClient {
     required String roomJid,
     required String messageId,
     required List<String> reactions,
+    ReactionPushHint? push,
   }) async {
     final id = 'message-reaction:${DateTime.now().millisecondsSinceEpoch}';
     final jid = xmlEscape(_boundJid ?? '');
+    final attrs = <String, String>{
+      'senderFirstName': user.firstName ?? '',
+      'senderLastName': user.lastName ?? '',
+      'senderJID': _boundJid ?? '',
+      'roomJid': roomJid,
+      if ((user.photoUrl ?? '').isNotEmpty) 'photoURL': user.photoUrl!,
+      ...?push?.attributes,
+    };
     _sendRaw(
       '<message id="$id" type="groupchat"$_fromAttr to="${xmlEscape(roomJid)}">'
       '<reactions id="${xmlEscape(messageId)}" from="$jid" xmlns="urn:xmpp:reactions:0">'
       '${reactions.map((r) => '<reaction>${xmlEscape(r)}</reaction>').join()}'
       '</reactions>'
-      '<data senderFirstName="${xmlEscape(user.firstName ?? '')}" senderLastName="${xmlEscape(user.lastName ?? '')}"/>'
+      '${_dataElement(attrs)}'
       '<store xmlns="urn:xmpp:hints"/>'
       '</message>',
     );
@@ -1007,6 +1016,61 @@ class XmppClient {
       '</x></message>',
     );
   }
+}
+
+/// Push hints of a reaction (web 251c5cda): sent only when an emoji is
+/// added to someone else's message.
+class ReactionPushHint {
+  const ReactionPushHint({
+    required this.messageAuthor,
+    required this.messageText,
+    this.isMediafile = false,
+    this.mimetype = '',
+    this.fileName = '',
+  });
+
+  final String messageAuthor;
+  final String messageText;
+  final bool isMediafile;
+  final String mimetype;
+  final String fileName;
+
+  Map<String, String> get attributes => <String, String>{
+        'push': 'true',
+        'messageAuthor': messageAuthor,
+        'messageText': messageText,
+        'isMediafile': '$isMediafile',
+        'mimetype': mimetype,
+        'fileName': fileName,
+      };
+}
+
+/// Max characters of the target text in a reaction push.
+const int kReactionMessageTextMax = 120;
+
+/// Web rule: a hint only when adding, the new list is non-empty, and the
+/// target has an author who is not me. E2EE rooms send no text.
+ReactionPushHint? reactionPushHint({
+  required ChatMessage target,
+  required bool adding,
+  required List<String> next,
+  required bool targetIsMine,
+  required bool e2ee,
+}) {
+  final author = target.user.xmppUsername ?? target.user.id ?? '';
+  if (!adding || next.isEmpty || targetIsMine || author.isEmpty) return null;
+  final text = e2ee
+      ? ''
+      : (target.text.length > kReactionMessageTextMax
+          ? target.text.substring(0, kReactionMessageTextMax)
+          : target.text);
+  return ReactionPushHint(
+    messageAuthor: author,
+    messageText: text,
+    isMediafile: target.isMedia,
+    mimetype: target.mimeType ?? '',
+    fileName: target.data['originalName'] ?? target.data['fileName'] ?? '',
+  );
 }
 
 /// The `ns:getrooms:setprofile` IQ of a room picture (web setRoomImage).

@@ -38,6 +38,8 @@ extension ChatControllerAccount on ChatComponentController {
     if (next.isEmpty) return;
     await _userApi.updateChatLanguage(next);
     await _updateUser((user) => user.copyWith(chatLanguage: next));
+    // The push language follows it (re-POST of the same token).
+    unawaited(_push.onLanguageChanged());
   }
 
   /// `PUT /v2/users/me/password`. On failure an [ApiException] whose

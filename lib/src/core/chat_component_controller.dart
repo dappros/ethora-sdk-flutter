@@ -1289,6 +1289,31 @@ class ChatComponentController {
       );
     }).toList();
     state.value = state.value.copyWith(rooms: updatedRooms);
+    _syncAppBadge(updatedRooms);
+  }
+
+  int? _lastBadge;
+
+  /// RN appBadge: the unread total to the host's badge hook, when changed.
+  void _syncAppBadge(List<ChatRoom> rooms) {
+    final push = config.pushNotifications;
+    final hook = push?.onAppBadge;
+    if (hook == null || push?.syncAppBadge == false) return;
+    final total = rooms.fold<int>(0, (sum, r) => sum + r.unreadCount);
+    if (total == _lastBadge) return;
+    _lastBadge = total;
+    try {
+      hook(total);
+    } catch (e) {
+      _log(ChatLogLevel.warn, ChatLogCategory.system, 'onAppBadge threw: $e');
+    }
+  }
+
+  /// Call when the app returns to the foreground: a push may have changed
+  /// the badge, so it is set again.
+  void resyncAppBadge() {
+    _lastBadge = null;
+    _syncAppBadge(state.value.rooms);
   }
 
   void _log(ChatLogLevel level, ChatLogCategory category, String message) {

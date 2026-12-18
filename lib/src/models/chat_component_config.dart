@@ -647,6 +647,8 @@ class PushNotificationsConfig {
     this.apiUrl,
     this.projectName,
     this.getPushTokens,
+    this.syncAppBadge = true,
+    this.onAppBadge,
   });
 
   /// False turns registration and MucSub subscription off.
@@ -666,6 +668,14 @@ class PushNotificationsConfig {
   /// on `controller.refreshPushTokens()`. Return the chat token and, on iOS,
   /// the VoIP one. The hook runs in addition to `registerPushToken`.
   final Future<List<PushTokenRegistration>> Function()? getPushTokens;
+
+  /// RN appBadge: keep the app icon badge at the unread total. False leaves
+  /// the badge to the host.
+  final bool syncAppBadge;
+
+  /// Receives the unread total (0 when all read) whenever it changes, so the
+  /// host sets the OS badge with its own plugin (the SDK has none).
+  final void Function(int count)? onAppBadge;
 }
 
 /// A device token the host hands to the SDK. A null [tokenType] is detected

@@ -9,6 +9,7 @@ import '../networking/api_client.dart';
 import '../networking/xmpp_client.dart';
 import 'push_api.dart';
 import 'push_payload.dart';
+import 'push_install_store.dart';
 import 'push_registration.dart';
 import 'push_storage.dart';
 import 'push_subscription_service.dart';
@@ -31,6 +32,7 @@ class ChatPushCoordinator {
     http.Client? gatewayClient,
     DateTime Function()? now,
     void Function(String message)? log,
+    PushInstallStore? installStore,
   })  : _apiClient = apiClient,
         _state = state,
         _xmpp = xmpp,
@@ -44,6 +46,7 @@ class ChatPushCoordinator {
       storage: _storage,
       log: _log,
       tokenHook: config.pushNotifications?.getPushTokens,
+      installStore: installStore,
     );
     subscriptions = PushSubscriptionService(storage: _storage);
   }
@@ -90,8 +93,27 @@ class ChatPushCoordinator {
       projectName: (_push?.projectName ?? '').trim(),
       gatewayUrl: (_push?.apiUrl ?? '').trim(),
       configEnabled: _push?.enabled != false,
+      // Gateway mode gets no language.
+      language: (_push?.apiUrl ?? '').trim().isNotEmpty
+          ? null
+          : resolvePushLanguage(
+              readerLocale: config.translates?.readerLocale,
+              uiLocale: config.i18n?.locale,
+              chatLanguage: user?.chatLanguage,
+            ),
+      server: config.normalizedBaseUrl,
     );
   }
+
+  /// The push language may have changed (chat language picked): re-POST the
+  /// same token when it did.
+  Future<void> onLanguageChanged() => manager.syncHeldTokens();
+
+  /// RN getPushDiagnostics.
+  Future<Map<String, Object?>> diagnostics() => manager.diagnostics();
+
+  /// RN getPushDeviceId: for hosts that register tokens themselves.
+  Future<String?> deviceId() => manager.deviceId();
 
   Future<RegisterPushOutcome> registerPushToken(
     String token, {

@@ -50,6 +50,12 @@ bool isCallPush(Map<String, dynamic> data) {
   return callId.isNotEmpty && hasCallField;
 }
 
+/// A reaction push (`type: reaction`): hosts show it silently and never as
+/// an in-app toast while the app is in front (web 251c5cda).
+bool isReactionPush(Map<String, dynamic> data) =>
+    (_firstText(data, const <String>['type', 'pushType']) ?? '').toLowerCase() ==
+    'reaction';
+
 /// The room a chat push points at: the first of `jid`, `chatJid`, `roomJid`,
 /// `roomJID`.
 String? pushRoomJid(Map<String, dynamic> data) =>

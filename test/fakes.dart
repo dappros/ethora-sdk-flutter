@@ -192,6 +192,7 @@ class FakeXmppClient extends XmppClient {
     required String roomJid,
     required String messageId,
     required List<String> reactions,
+    ReactionPushHint? push,
   }) async {
     sentReactions.add((roomJid, messageId, reactions));
   }

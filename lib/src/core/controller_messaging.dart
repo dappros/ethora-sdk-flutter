@@ -66,13 +66,21 @@ extension ChatControllerMessaging on ChatComponentController {
             .map((e) => e.value.emoji)
             .firstOrNull ??
         const <String>[];
-    final next = own.contains(emoji)
-        ? own.where((e) => e != emoji).toList()
-        : <String>[...own, emoji];
+    final adding = !own.contains(emoji);
+    final next = adding
+        ? <String>[...own, emoji]
+        : own.where((e) => e != emoji).toList();
     await _xmpp?.sendReaction(
       roomJid: roomJid,
       messageId: message.id,
       reactions: next,
+      push: reactionPushHint(
+        target: message,
+        adding: adding,
+        next: next,
+        targetIsMine: isOwnMessage(message),
+        e2ee: _roomByJid(roomJid)?.e2ee == true,
+      ),
     );
   }
 
