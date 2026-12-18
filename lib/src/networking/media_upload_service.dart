@@ -48,7 +48,11 @@ class MediaUploadService {
   MediaUploadService({
     required this.apiClient,
     required this.log,
+    this.endpoint = 'auto',
   });
+
+  /// `auto`, `secure` (never fall back) or `legacy` (never call secure).
+  final String endpoint;
 
   final ApiClient apiClient;
   final void Function(ChatLogEvent event) log;
@@ -64,7 +68,7 @@ class MediaUploadService {
     required String filename,
     required String mimeType,
   }) async {
-    if (!_secureUnavailable) {
+    if (endpoint != 'legacy' && !_secureUnavailable) {
       try {
         final body = await apiClient.upload(
           kSecureUploadEndpoint,
@@ -76,7 +80,7 @@ class MediaUploadService {
         return _firstResult(body);
       } catch (error) {
         if (isUploadBlocked(error)) throw const UploadBlockedException();
-        if (!_canFallBack(error)) rethrow;
+        if (endpoint == 'secure' || !_canFallBack(error)) rethrow;
         _secureUnavailable = true;
         log(
           ChatLogEvent(

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:xml/xml.dart';
 
 import '../models/chat_component_config.dart';
 import '../models/chat_message.dart';
@@ -42,6 +43,7 @@ import 'message_search_session.dart';
 import 'room_events.dart';
 import 'translation.dart';
 import 'trust_safety.dart';
+import 'live_config.dart';
 import 'chat_link.dart';
 import '../networking/trust_safety_service.dart';
 import '../networking/message_search_service.dart';
@@ -57,6 +59,7 @@ part 'controller_account.dart';
 part 'controller_push.dart';
 part 'controller_calls.dart';
 part 'controller_safety.dart';
+part 'controller_config.dart';
 
 typedef XmppClientFactory = XmppClient Function({
   required XmppSettings settings,
@@ -123,13 +126,16 @@ const Duration kTypingExpiry = Duration(seconds: 8);
 
 class ChatComponentController {
   ChatComponentController({
-    required this.config,
+    required ChatComponentConfig config,
     ChatComponentStore? store,
     ApiClient? apiClient,
     AuthService? authService,
     RoomsService? roomsService,
     XmppClientFactory? xmppClientFactory,
-  }) : _store = store ?? ChatComponentStore() {
+  })  : _hostConfig = config,
+        _config = config,
+        _store = store ?? ChatComponentStore() {
+    liveConfig = ValueNotifier<ChatComponentConfig>(config);
     _apiClient = apiClient ??
         ApiClient(
           config: config,
@@ -142,7 +148,11 @@ class ChatComponentController {
           clearSession: _onSessionExpired,
           log: _emitLog,
         );
-    _mediaUploads = MediaUploadService(apiClient: _apiClient, log: _emitLog);
+    _mediaUploads = MediaUploadService(
+      apiClient: _apiClient,
+      log: _emitLog,
+      endpoint: config.uploads?.endpoint ?? 'auto',
+    );
     _authService = authService ??
         AuthService(apiClient: _apiClient, config: config, log: _emitLog);
     _roomsService = roomsService ??
@@ -154,7 +164,16 @@ class ChatComponentController {
     );
   }
 
-  final ChatComponentConfig config;
+  /// The config in effect: the host's, with its visual keys updated live
+  /// ([updateConfig]) and the server look (`remoteAppearance`) on top.
+  ChatComponentConfig get config => _config;
+  ChatComponentConfig _config;
+  ChatComponentConfig _hostConfig;
+  Map<String, Object> _remoteRecord = const <String, Object>{};
+  final _LiveConfigRuntime _live = _LiveConfigRuntime();
+
+  /// [config] as a listenable: the UI re-renders when it changes.
+  late final ValueNotifier<ChatComponentConfig> liveConfig;
   final ChatComponentStore _store;
   final ConfigResolver _configResolver = const ConfigResolver();
   final UnreadService _unreadService = const UnreadService();
@@ -254,6 +273,7 @@ class ChatComponentController {
       clearErrorMessage: true,
       requiresLogin: false,
     );
+    await _startRemoteAppearance();
 
     try {
       ChatUser? user;
@@ -411,6 +431,7 @@ class ChatComponentController {
       _xmppAuthRecovery = _recoverXmppAuth(xmpp);
     };
     xmpp.hasSendsAwaitingEcho = _hasSendsAwaitingEcho;
+    xmpp.onRawMessage = _notifyXmppEvent;
     xmpp.onMessage = _handleIncomingMessage;
     xmpp.onEdit = _handleEdit;
     xmpp.onDelete = _handleDelete;
@@ -607,7 +628,7 @@ class ChatComponentController {
     );
   }
 
-  void _enqueueMedia(
+  Future<bool> _enqueueMedia(
     String messageId,
     String roomJid,
     String mediaUrl,
@@ -616,7 +637,7 @@ class ChatComponentController {
     List<Map<String, dynamic>> files = const <Map<String, dynamic>>[],
     String? caption,
   }) {
-    unawaited(_sendQueue.enqueue(
+    return _sendQueue.enqueue(
       id: messageId,
       roomJid: roomJid,
       task: () async {
@@ -633,7 +654,7 @@ class ChatComponentController {
         );
         return true;
       },
-    ));
+    );
   }
 
   /// Re-sends a failed message with the same id, like web resendMessage
@@ -668,7 +689,7 @@ class ChatComponentController {
         mainMessage: item.mainMessage,
       );
     } else {
-      _enqueueMedia(
+      unawaited(_enqueueMedia(
         messageId,
         roomJid,
         item.mediaUrl ?? '',
@@ -676,7 +697,7 @@ class ChatComponentController {
         item.file ?? const <String, dynamic>{},
         files: item.files,
         caption: item.caption,
-      );
+      ));
     }
   }
 
@@ -924,7 +945,7 @@ class ChatComponentController {
           mainMessage: item.mainMessage,
         );
       } else {
-        _enqueueMedia(
+        unawaited(_enqueueMedia(
           item.messageId,
           item.roomJid,
           item.mediaUrl ?? '',
@@ -932,7 +953,7 @@ class ChatComponentController {
           item.file ?? const <String, dynamic>{},
           files: item.files,
           caption: item.caption,
-        );
+        ));
       }
     }
   }
@@ -1340,8 +1361,10 @@ class ChatComponentController {
     _xmpp?.disconnect();
     _resetRuntimeState();
     _ts.dispose();
+    _disposeLiveConfig();
     _logController.close();
     state.dispose();
+    liveConfig.dispose();
   }
 
   /// Sends ONE message carrying every file in [files], in pick order, like
@@ -1397,7 +1420,11 @@ class ChatComponentController {
       throw Exception('Media upload returned empty location');
     }
     final mimeType = picked.first.mimeType;
-    final trimmedCaption = caption?.trim() ?? '';
+    final fullCaption = caption?.trim() ?? '';
+    // Web captionMode: `separate` (default) sends the caption as its own
+    // text once the media send settled; `inline` puts it on the media.
+    final inline = config.attachments?.captionMode == 'inline';
+    final trimmedCaption = inline ? fullCaption : '';
     final sensitive = sensitiveOfUploads(results);
 
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -1435,7 +1462,7 @@ class ChatComponentController {
     _setPendingSendState(messageId, roomJid);
     _armWatchdog(messageId, roomJid, kMediaPendingWatchdog);
     promoteRoomHistory(roomJid);
-    _enqueueMedia(
+    final sent = _enqueueMedia(
       messageId,
       roomJid,
       mediaUrl,
@@ -1444,6 +1471,9 @@ class ChatComponentController {
       files: results,
       caption: trimmedCaption.isEmpty ? null : trimmedCaption,
     );
+    if (!inline && fullCaption.isNotEmpty) {
+      unawaited(sent.whenComplete(() => sendText(roomJid, fullCaption)));
+    }
   }
 
   /// A refresh response carried a new `fileToken`: keep it in secure storage

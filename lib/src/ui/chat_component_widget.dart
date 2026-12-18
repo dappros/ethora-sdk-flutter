@@ -44,6 +44,31 @@ class _ChatComponentState extends State<ChatComponent> {
   /// Phone layout: the room list is a page of its own; false shows the chat.
   bool _phoneShowsList = true;
 
+  /// The widget's config with the controller's live look and layout keys
+  /// (live updates and the server look on top).
+  ChatComponentConfig get _config {
+    final live = widget.controller.config;
+    if (!identical(live, _liveSeen) || !identical(widget.config, _baseSeen)) {
+      _liveSeen = live;
+      _baseSeen = widget.config;
+      _merged = widget.config.withVisualFrom(live);
+    }
+    return _merged!;
+  }
+
+  ChatComponentConfig? _liveSeen;
+  ChatComponentConfig? _baseSeen;
+  ChatComponentConfig? _merged;
+
+  @override
+  void didUpdateWidget(ChatComponent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A new host config on a mounted chat applies its look at once.
+    if (!identical(oldWidget.config, widget.config)) {
+      widget.controller.updateConfig(widget.config);
+    }
+  }
+
   ChatTheme? _theme;
   ChatStrings? _strings;
   String? _themeKey;
@@ -52,6 +77,9 @@ class _ChatComponentState extends State<ChatComponent> {
   @override
   void initState() {
     super.initState();
+    if (!identical(widget.config, widget.controller.config)) {
+      widget.controller.updateConfig(widget.config);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.controller.initialize();
     });
@@ -66,7 +94,7 @@ class _ChatComponentState extends State<ChatComponent> {
   }
 
   ChatTheme _resolveTheme(BuildContext context) {
-    final config = widget.config;
+    final config = _config;
     final platform = MediaQuery.platformBrightnessOf(context);
     final key = '${config.colorScheme}|$platform|${identityHashCode(config.colors)}|'
         '${identityHashCode(config.typography)}';
@@ -83,10 +111,10 @@ class _ChatComponentState extends State<ChatComponent> {
   }
 
   ChatStrings _resolveStrings(ChatComponentState state) {
-    final locale = state.user?.appLanguage ?? widget.config.i18n?.locale;
-    final key = '$locale|${identityHashCode(widget.config.i18n?.strings)}';
+    final locale = state.user?.appLanguage ?? _config.i18n?.locale;
+    final key = '$locale|${identityHashCode(_config.i18n?.strings)}';
     if (_strings == null || _stringsKey != key) {
-      _strings = ChatStrings.resolve(locale, widget.config.i18n?.strings);
+      _strings = ChatStrings.resolve(locale, _config.i18n?.strings);
       _stringsKey = key;
     }
     return _strings!;
@@ -94,6 +122,13 @@ class _ChatComponentState extends State<ChatComponent> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<ChatComponentConfig>(
+      valueListenable: widget.controller.liveConfig,
+      builder: (context, _, __) => _buildThemed(context),
+    );
+  }
+
+  Widget _buildThemed(BuildContext context) {
     final theme = _resolveTheme(context);
     return ValueListenableBuilder<ChatComponentState>(
       valueListenable: widget.controller.state,
@@ -111,7 +146,7 @@ class _ChatComponentState extends State<ChatComponent> {
                   color: theme.bg,
                   child: CallOverlayHost(
                     controller: widget.controller,
-                    config: widget.config,
+                    config: _config,
                     child: _buildBody(context, state, strings, theme),
                   ),
                 ),
@@ -131,7 +166,7 @@ class _ChatComponentState extends State<ChatComponent> {
   ) {
     final blocked = state.accountBlocked;
     if (blocked != null) {
-      final c = widget.config;
+      final c = _config;
       final ownLoginForm = c.defaultLogin == true &&
           c.customLogin?.enabled != true &&
           c.jwtLogin?.enabled != true &&
@@ -205,7 +240,7 @@ class _ChatComponentState extends State<ChatComponent> {
   }
 
   Widget _buildChat(BuildContext context, ChatComponentState state) {
-    final config = widget.config;
+    final config = _config;
     final controller = widget.controller;
     final theme = ChatUiScope.of(context).theme;
     final room = _selectedRoom(state);
@@ -278,7 +313,7 @@ class _ChatComponentState extends State<ChatComponent> {
 
   List<Widget> _headerActions(BuildContext context, ChatRoom? room) {
     final ui = ChatUiScope.of(context);
-    final config = widget.config;
+    final config = _config;
     final controller = widget.controller;
     return <Widget>[
       if (room != null)

@@ -152,6 +152,9 @@ class XmppClient {
   void Function(ParsedPresence presence)? onPresence;
   void Function(ParsedMessageError error)? onMessageError;
   void Function(ParsedModerationNotice notice)? onModeration;
+
+  /// Every inbound `<message/>` before any routing (web onXmppEvent).
+  void Function(XmlElement stanza)? onRawMessage;
   void Function(ParsedTranslationUpdate update)? onTranslationUpdate;
 
   /// RN ensureStreamAlive: while a send waits for its echo the keepalive
@@ -427,6 +430,11 @@ class XmppClient {
   String nextStanzaId(String prefix) => _nextId(prefix);
 
   void _handleMessage(XmlElement node) {
+    try {
+      onRawMessage?.call(node);
+    } catch (e) {
+      _log(ChatLogLevel.warn, 'onXmppEvent failed: $e');
+    }
     for (final interceptor
         in List<bool Function(XmlElement message)>.of(messageInterceptors)) {
       if (interceptor(node)) return;

@@ -170,12 +170,15 @@ extension ChatControllerRooms on ChatComponentController {
       refreshUser: (username) => unawaited(_refreshUserProfile(username)),
     );
     _rooms.router = router;
-    xmpp.onEthoraEvent = (event) => router.handle(
-          event,
-          ownDomain: xmpp.ownDomain,
-          appId: _sessionAppId,
-          trustedSenders: config.trustedEventSenders,
-        );
+    xmpp.onEthoraEvent = (event) {
+      if (_onConfigUpdatedEvent(event, xmpp.ownDomain)) return;
+      router.handle(
+        event,
+        ownDomain: xmpp.ownDomain,
+        appId: _sessionAppId,
+        trustedSenders: config.trustedEventSenders,
+      );
+    };
     xmpp.onMembership = _handleMembership;
     xmpp.onPresence = _handleRoomPresence;
   }
