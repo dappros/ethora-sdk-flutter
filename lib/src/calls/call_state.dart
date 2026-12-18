@@ -30,6 +30,8 @@ class CallSessionState {
     this.callerName,
     this.callerXmppUsername,
     this.peerRinging = false,
+    this.ringExpiresAt,
+    this.answerUntil,
   });
 
   static const CallSessionState idle = CallSessionState();
@@ -87,6 +89,13 @@ class CallSessionState {
   /// The callee's phone is ringing (server `call-state-ringing` relay).
   final bool peerRinging;
 
+  /// Caller: the server's end of the ring window (create response or a
+  /// trusted call-token `expiresAt`), epoch ms.
+  final int? ringExpiresAt;
+
+  /// Callee: Answer is offered until this time (epoch ms).
+  final int? answerUntil;
+
   bool get isIdle => phase == CallPhase.idle;
   bool get isIncoming => direction == CallDirection.incoming;
   bool get isOutgoing => direction == CallDirection.outgoing;
@@ -129,6 +138,8 @@ class CallSessionState {
     bool clearError = false,
     int? connectedAt,
     bool? peerRinging,
+    int? ringExpiresAt,
+    int? answerUntil,
   }) {
     return CallSessionState(
       phase: phase ?? this.phase,
@@ -150,6 +161,8 @@ class CallSessionState {
       callerName: callerName,
       callerXmppUsername: callerXmppUsername,
       peerRinging: peerRinging ?? this.peerRinging,
+      ringExpiresAt: ringExpiresAt ?? this.ringExpiresAt,
+      answerUntil: answerUntil ?? this.answerUntil,
     );
   }
 
@@ -194,6 +207,7 @@ class CallSessionState {
     bool? group,
     String? livekitUrl,
     List<IceServerConfig>? iceServers,
+    int? ringExpiresAt,
   }) {
     if (direction != CallDirection.outgoing) return this;
     if (startedAt != this.startedAt) return this;
@@ -227,6 +241,7 @@ class CallSessionState {
       callerName: callerName,
       callerXmppUsername: callerXmppUsername,
       peerRinging: peerRinging,
+      ringExpiresAt: ringExpiresAt ?? this.ringExpiresAt,
     );
   }
 
@@ -245,12 +260,14 @@ class CallSessionState {
     String? livekitUrl,
     String? callerName,
     String? callerXmppUsername,
+    int? answerUntil,
     required int nowMs,
   }) {
     final bare = (roomBareName ?? '').isNotEmpty
         ? roomBareName
         : roomJid.split('@').first;
     return CallSessionState(
+      answerUntil: answerUntil,
       phase: CallPhase.ringingIncoming,
       direction: CallDirection.incoming,
       kind: kind,
@@ -278,6 +295,7 @@ class CallSessionState {
     required String token,
     String? callId,
     String? livekitUrl,
+    int? ringExpiresAt,
     required int nowMs,
   }) {
     if (direction != CallDirection.outgoing) return this;
@@ -303,6 +321,7 @@ class CallSessionState {
       callerName: callerName,
       callerXmppUsername: callerXmppUsername,
       peerRinging: peerRinging,
+      ringExpiresAt: ringExpiresAt ?? this.ringExpiresAt,
     );
   }
 
@@ -326,6 +345,7 @@ class CallSessionState {
       iceServers: iceServers,
       callerName: callerName,
       callerXmppUsername: callerXmppUsername,
+      answerUntil: answerUntil,
     );
   }
 
@@ -348,6 +368,8 @@ class CallSessionState {
         iceServers: iceServers,
         callerName: callerName,
         callerXmppUsername: callerXmppUsername,
+        ringExpiresAt: ringExpiresAt,
+        answerUntil: answerUntil,
       );
 
   /// The media is up. Anchors [connectedAt] once, so a mid-call reconnect
@@ -382,6 +404,7 @@ bool shouldEndCallForState(
       current.callId != callIdAttr;
   final lower = state.toLowerCase();
   final terminal = const <String>{
+    'missed',
     'ended',
     'declined',
     'cancelled',

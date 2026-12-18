@@ -14,8 +14,9 @@ import 'native_call_ui.dart';
 
 const String _kNativeAppName = 'Ethora';
 
-/// Ring time on the native UI before it reports a missed call.
-const int kNativeRingTimeoutMs = 45000;
+/// Ring time on the native UI when the call has no Answer deadline: the
+/// 60 s ring window minus the 5 s connect buffer (DPP-890).
+const int kNativeRingTimeoutMs = 55000;
 
 class FlutterNativeCallUi implements NativeCallUi {
   FlutterNativeCallUi({this.appName = _kNativeAppName});
@@ -58,6 +59,13 @@ class FlutterNativeCallUi implements NativeCallUi {
     );
   }
 
+  static int _ringMs(NativeCallInfo info) {
+    final until = info.answerUntil;
+    if (until == null) return kNativeRingTimeoutMs;
+    final left = until - DateTime.now().millisecondsSinceEpoch;
+    return left < 1000 ? 1000 : left;
+  }
+
   CallKitParams _params(NativeCallInfo info, {bool ongoing = false}) {
     final video = info.kind == CallKind.video;
     final name = info.callerName.isNotEmpty
@@ -72,7 +80,7 @@ class FlutterNativeCallUi implements NativeCallUi {
       appName: appName,
       handle: info.roomName.isNotEmpty ? info.roomName : subtitle,
       type: video ? 1 : 0,
-      duration: kNativeRingTimeoutMs,
+      duration: _ringMs(info),
       // The push data round-trips so an accept after a cold start can rebuild
       // the call.
       extra: <String, dynamic>{...info.extra, 'callId': info.callId},

@@ -13,6 +13,7 @@
 import 'dart:async';
 
 import '../call_mode.dart';
+import '../call_timing.dart';
 import 'p2p_ice_policy.dart';
 import 'p2p_negotiator.dart';
 import 'p2p_ports.dart';
@@ -100,12 +101,16 @@ class P2PCallParams {
 
 class P2PCallEvents {
   const P2PCallEvents({
+    this.onAnswerReceived,
     this.onNegotiated,
     this.onConnected,
     this.onRemoteEnd,
     this.onFailed,
     this.onDisposed,
   });
+
+  /// Caller: the first answer arrived (fired once, before negotiation ends).
+  final void Function()? onAnswerReceived;
 
   /// The offer/answer exchange completed: media is now negotiating.
   final void Function()? onNegotiated;
@@ -131,7 +136,7 @@ class P2PTimings {
     // callee that was still reconnecting (woken by push) missed the first
     // copy, and the stanzas are not stored for later. Duplicates are no-ops
     // there.
-    this.offerResendMs = const <int>[4000, 10000],
+    this.offerResendMs = kP2pOfferResendMs,
   });
 
   final int connectTimeoutMs;
@@ -690,6 +695,10 @@ class P2PCallController {
         case ApplyOffer():
           await _applyOffer(command);
         case ApplyAnswer():
+          if (!_answerReceived) {
+            _answerReceived = true;
+            _events.onAnswerReceived?.call();
+          }
           await pc.setRemoteDescription('answer', command.sdp);
           await _runCommands(_negotiator.markRemoteApplied());
           _onNegotiated();
@@ -728,6 +737,8 @@ class P2PCallController {
     _openCandidateGate();
     if (command.initial) _onNegotiated();
   }
+
+  bool _answerReceived = false;
 
   void _onNegotiated() {
     if (_negotiated || _disposed) return;

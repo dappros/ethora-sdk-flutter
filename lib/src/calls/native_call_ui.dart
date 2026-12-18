@@ -16,6 +16,7 @@ class NativeCallInfo {
     this.isGroup = false,
     this.extra = const <String, dynamic>{},
     this.accepted = false,
+    this.answerUntil,
   });
 
   final String callId;
@@ -30,6 +31,9 @@ class NativeCallInfo {
 
   /// The user already accepted it natively.
   final bool accepted;
+
+  /// Ring on the native UI until then (epoch ms); null uses the default.
+  final int? answerUntil;
 
   /// CallKit wants a UUID for a call.
   String get uuid => callUuid(callId);

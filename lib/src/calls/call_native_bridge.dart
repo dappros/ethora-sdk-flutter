@@ -151,6 +151,7 @@ class CallNativeBridge {
       roomName: s.roomName ?? '',
       kind: s.kind,
       isGroup: s.isGroup,
+      answerUntil: s.answerUntil,
       extra: <String, dynamic>{
         'callId': _keyOf(s),
         'callRoom': s.roomBareName ?? '',

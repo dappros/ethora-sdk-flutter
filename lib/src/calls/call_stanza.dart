@@ -258,11 +258,22 @@ Object? classifyCallMessage(XmlElement stanza) {
 bool callStateHasLogData(XmlElement data) {
   final caller = (data.getAttribute('callerXmppUsername') ?? '').trim();
   final duration = data.getAttribute('durationMs');
-  return caller.isNotEmpty || (duration != null && duration.isNotEmpty);
+  if (caller.isNotEmpty || (duration != null && duration.isNotEmpty)) {
+    return true;
+  }
+  // A server outcome (missed / declined) of a known call is a log entry too.
+  final callId =
+      (data.getAttribute('callId') ?? data.getAttribute('callid') ?? '').trim();
+  bool on(String name) {
+    final v = (data.getAttribute(name) ?? '').trim().toLowerCase();
+    return v == 'true' || v == '1';
+  }
+  return callId.isNotEmpty && (on('missed') || on('declined'));
 }
 
 bool isTerminalCallState(String state) {
   switch (state.toLowerCase()) {
+    case 'missed':
     case 'ended':
     case 'declined':
     case 'cancelled':

@@ -145,6 +145,7 @@ class ParsedCallTokenAttrs {
     required this.livekitUrl,
     required this.callerName,
     required this.caller,
+    this.expiresAt,
   });
 
   final String token;
@@ -171,6 +172,9 @@ class ParsedCallTokenAttrs {
   /// Caller's xmppUsername when well formed, else null. Same trust rule.
   final String? caller;
 
+  /// End of the ring window (epoch ms). Same trust rule.
+  final int? expiresAt;
+
   /// Copy with the sender-controlled network and identity attributes removed.
   ParsedCallTokenAttrs withoutUntrustedFields() => ParsedCallTokenAttrs(
         token: token,
@@ -189,7 +193,8 @@ class ParsedCallTokenAttrs {
       livekitUrl != null ||
       iceServers != null ||
       callerName.isNotEmpty ||
-      caller != null;
+      caller != null ||
+      expiresAt != null;
 }
 
 /// Tolerant reader for the call-token stanza. A server that sends neither
@@ -217,7 +222,14 @@ ParsedCallTokenAttrs parseCallTokenAttrs(Map<String, String>? attrs) {
         mode == CallMode.livekit ? normalizeLivekitUrl(a['livekitUrl']) : null,
     callerName: sanitizeCallName(a['callerName']),
     caller: sanitizeXmppUsername(a['caller']),
+    expiresAt: positiveEpochMs(a['expiresAt']),
   );
+}
+
+/// A positive epoch ms value, else null.
+int? positiveEpochMs(Object? raw) {
+  final n = num.tryParse('${raw ?? ''}'.trim());
+  return n != null && n > 0 ? n.toInt() : null;
 }
 
 /// Normalised `POST /v1/chats/call/create/:chatName` response.
@@ -230,6 +242,7 @@ class CallCreateResult {
     required this.livekitUrl,
     required this.iceServers,
     required this.ttlSeconds,
+    this.expiresAt,
   });
 
   final String? callId;
@@ -241,6 +254,9 @@ class CallCreateResult {
   final String? livekitUrl;
   final List<IceServerConfig> iceServers;
   final int? ttlSeconds;
+
+  /// End of the ring window (epoch ms), DPP-890.
+  final int? expiresAt;
 }
 
 /// Reads the create response. Old servers answer with no `mode`, which maps to
@@ -269,6 +285,7 @@ CallCreateResult parseCallCreateResponse(Object? data, CallKind fallbackKind) {
         ? normalizeIceServers(d['iceServers'])
         : const <IceServerConfig>[],
     ttlSeconds: ttl != null && ttl > 0 ? ttl.toInt() : null,
+    expiresAt: positiveEpochMs(d['expiresAt']),
   );
 }
 

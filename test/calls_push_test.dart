@@ -344,8 +344,11 @@ void main() {
     });
 
     test('an unanswered ring dismisses itself', () async {
-      final s = Setup(incomingRingTimeout: const Duration(milliseconds: 40));
-      s.p2pToken();
+      final s = Setup(
+        incomingRingTimeout: const Duration(milliseconds: 40),
+        answerBuffer: Duration.zero,
+      );
+      s.p2pToken(ageMs: 0);
       await s.settle();
       expect(s.state.isRingingIncoming, isTrue);
       await Future<void>.delayed(const Duration(milliseconds: 90));
