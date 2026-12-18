@@ -12,6 +12,7 @@ import '../../models/chat_room.dart';
 import '../../models/media_attachment.dart';
 import '../../networking/api_client.dart';
 import '../../theme/chat_theme.dart';
+import 'avatar_crop.dart';
 import 'room_ui.dart';
 
 /// Starts a chat: a private chat with one person, or a new group or public
@@ -119,7 +120,9 @@ class _NewChatViewState extends State<NewChatView> {
   }
 
   Future<void> _pickAvatar() async {
-    final file = await pickRoomImage();
+    final picked = await pickRoomImage();
+    if (picked == null || !mounted) return;
+    final file = await cropAvatar(context, picked);
     if (file == null || !mounted) return;
     setState(() => _avatar = file);
   }

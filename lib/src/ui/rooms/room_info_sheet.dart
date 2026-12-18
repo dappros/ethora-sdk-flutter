@@ -9,6 +9,7 @@ import '../../networking/room_actions_service.dart';
 import '../../networking/stanza_parser.dart';
 import '../files/chat_files_panel.dart';
 import 'report_room_sheet.dart';
+import 'avatar_crop.dart';
 import 'room_ui.dart';
 
 /// Members shown before "Show more".
@@ -329,7 +330,9 @@ class _RoomInfoViewState extends State<RoomInfoView> {
 
   Future<void> _pickPicture(ChatRoom room) async {
     final strings = context.chatStrings;
-    final file = await pickRoomImage();
+    final picked = await pickRoomImage();
+    if (picked == null || !mounted) return;
+    final file = await cropAvatar(context, picked);
     if (file == null || !mounted) return;
     setState(() => _busy = true);
     try {
