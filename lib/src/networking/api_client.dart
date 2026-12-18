@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 
 import '../models/chat_component_config.dart';
 import '../core/chat_component_log.dart';
+import '../core/trust_safety.dart'
+    show AccountBlockedInfo, accountBlockedFromResponse, isSignInPath;
 import 'auth_refresh.dart';
 
 typedef TokenReader = Future<String?> Function();
@@ -99,6 +101,20 @@ class ApiClient {
   /// then fresh and the request is retried.
   final Future<bool> Function()? hostRecovery;
 
+  /// Set once the API reported the account suspended or archived: every
+  /// request except sign-in is then refused locally (web accountBlockedGate).
+  AccountBlockedInfo? accountBlocked;
+
+  /// Called when [accountBlocked] is first learned.
+  void Function(AccountBlockedInfo info)? onAccountBlocked;
+
+  void _refuseIfBlocked(String path) {
+    final blocked = accountBlocked;
+    if (blocked != null && !isSignInPath(path)) {
+      throw ApiException(403, blocked.body);
+    }
+  }
+
   /// The single refresh-token rotation point (see [AuthRefresher]). Every
   /// refresh in the SDK goes through this instance.
   late final AuthRefresher auth;
@@ -137,6 +153,10 @@ class ApiClient {
   /// `POST /v1/users/login/refresh`, `Authorization: {refreshToken}`, empty
   /// JSON body (web authRefresh.ts requestRotation).
   Future<http.Response> _postRefresh(String refreshToken) {
+    // A blocked account never refreshes (not fatal: the session is kept).
+    if (accountBlocked != null) {
+      return Future<http.Response>.error(StateError('account_blocked'));
+    }
     return _httpClient.post(
       _uri('/v1/users/login/refresh'),
       headers: <String, String>{
@@ -215,6 +235,7 @@ class ApiClient {
   /// Rotates a token that is expired or about to be, before the request
   /// goes out. A fatal verdict ends the session.
   Future<void> _ensureFreshBeforeRequest(String path) async {
+    _refuseIfBlocked(path);
     if (_isAuthPath(path)) return;
     if (_config.refreshTokens?.enabled == false) return;
     // Cheap pre-check on the access token alone; the full read only happens
@@ -454,6 +475,13 @@ class ApiClient {
         timestamp: DateTime.now(),
       ),
     );
+
+    final blocked =
+        accountBlockedFromResponse(response.statusCode, response.body);
+    if (blocked != null && accountBlocked == null) {
+      accountBlocked = blocked;
+      onAccountBlocked?.call(blocked);
+    }
 
     if (response.statusCode == 401 && retryOn401) {
       if (await _refreshAfter401(path)) {

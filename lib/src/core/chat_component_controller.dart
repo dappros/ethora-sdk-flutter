@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:xml/xml.dart';
 
 import '../models/chat_component_config.dart';
 import '../models/chat_message.dart';
@@ -26,6 +27,10 @@ import '../networking/user_api.dart';
 import '../networking/xmpp_client.dart';
 import '../networking/xmpp_credentials.dart';
 import '../calls/call_log.dart';
+import '../calls/call_mode.dart' show CallKind;
+import '../calls/booking/pending_scheduled_call.dart';
+import '../calls/booking/scheduled_call_rules.dart';
+import '../calls/booking/scheduled_calls_api.dart';
 import '../calls/calls_coordinator.dart';
 import '../calls/calls_platform.dart';
 import '../models/video_calls_config.dart';
@@ -40,6 +45,11 @@ import 'history_cursor.dart';
 import 'jump_window.dart';
 import 'message_search_session.dart';
 import 'room_events.dart';
+import 'translation.dart';
+import 'trust_safety.dart';
+import 'live_config.dart';
+import 'chat_link.dart';
+import '../networking/trust_safety_service.dart';
 import '../networking/message_search_service.dart';
 import '../networking/room_actions_service.dart';
 import '../networking/files_service.dart';
@@ -52,6 +62,9 @@ part 'controller_auth.dart';
 part 'controller_account.dart';
 part 'controller_push.dart';
 part 'controller_calls.dart';
+part 'controller_safety.dart';
+part 'controller_config.dart';
+part 'controller_booking.dart';
 
 typedef XmppClientFactory = XmppClient Function({
   required XmppSettings settings,
@@ -118,13 +131,16 @@ const Duration kTypingExpiry = Duration(seconds: 8);
 
 class ChatComponentController {
   ChatComponentController({
-    required this.config,
+    required ChatComponentConfig config,
     ChatComponentStore? store,
     ApiClient? apiClient,
     AuthService? authService,
     RoomsService? roomsService,
     XmppClientFactory? xmppClientFactory,
-  }) : _store = store ?? ChatComponentStore() {
+  })  : _hostConfig = config,
+        _config = config,
+        _store = store ?? ChatComponentStore() {
+    liveConfig = ValueNotifier<ChatComponentConfig>(config);
     _apiClient = apiClient ??
         ApiClient(
           config: config,
@@ -137,18 +153,33 @@ class ChatComponentController {
           clearSession: _onSessionExpired,
           log: _emitLog,
         );
-    _mediaUploads = MediaUploadService(apiClient: _apiClient, log: _emitLog);
+    _mediaUploads = MediaUploadService(
+      apiClient: _apiClient,
+      log: _emitLog,
+      endpoint: config.uploads?.endpoint ?? 'auto',
+    );
     _authService = authService ??
         AuthService(apiClient: _apiClient, config: config, log: _emitLog);
     _roomsService = roomsService ??
         RoomsService(apiClient: _apiClient, config: config, log: _emitLog);
     _xmppClientFactory = xmppClientFactory ?? XmppClient.new;
+    _apiClient.onAccountBlocked = _onAccountBlocked;
     _sendQueue.bindConnectivity(
       () => _xmpp?.state == ChatConnectionState.online,
     );
   }
 
-  final ChatComponentConfig config;
+  /// The config in effect: the host's, with its visual keys updated live
+  /// ([updateConfig]) and the server look (`remoteAppearance`) on top.
+  ChatComponentConfig get config => _config;
+  ChatComponentConfig _config;
+  ChatComponentConfig _hostConfig;
+  Map<String, Object> _remoteRecord = const <String, Object>{};
+  final _LiveConfigRuntime _live = _LiveConfigRuntime();
+  final _BookingRuntime _booking = _BookingRuntime();
+
+  /// [config] as a listenable: the UI re-renders when it changes.
+  late final ValueNotifier<ChatComponentConfig> liveConfig;
   final ChatComponentStore _store;
   final ConfigResolver _configResolver = const ConfigResolver();
   final UnreadService _unreadService = const UnreadService();
@@ -159,6 +190,25 @@ class ChatComponentController {
   final Set<String> _sentCallbackDeliveredFor = <String>{};
   final Map<String, int> _roomEpoch = <String, int>{};
   final Map<String, Timer> _pendingWatchdogs = <String, Timer>{};
+
+  /// Text sends waiting for their echo: id -> first send ms (RN awaitingEcho).
+  final Map<String, int> _awaitingEcho = <String, int>{};
+  final Set<String> _watchdogExtended = <String>{};
+
+  /// Translation updates whose message is not loaded yet: room -> id ->
+  /// (translations, received ms). RN pendingTranslations.
+  final Map<String, Map<String, (Map<String, String>, int)>>
+      _bufferedTranslations =
+      <String, Map<String, (Map<String, String>, int)>>{};
+  final OnDemandScheduler _onDemand = OnDemandScheduler();
+  late final TrustSafetyRuntime _ts = TrustSafetyRuntime(
+    service: TrustSafetyService(api: _apiClient),
+    appId: () => _sessionAppId,
+    selfLocal: () => _myLocal,
+    disableSuspendedPeers: config.disableSuspendedPeers == true,
+  );
+  String? _accountBlockedFor;
+  String? _blockedHydratedFor;
   final Map<String, Map<String, (String, Timer)>> _typers =
       <String, Map<String, (String, Timer)>>{};
   final Set<String> _historyInFlight = <String>{};
@@ -229,6 +279,7 @@ class ChatComponentController {
       clearErrorMessage: true,
       requiresLogin: false,
     );
+    await _startRemoteAppearance();
 
     try {
       ChatUser? user;
@@ -301,6 +352,7 @@ class ChatComponentController {
   }
 
   Future<void> _applyLoggedInUser(ChatUser user) async {
+    _resetAccountBlockFor(user);
     await _store.setUser(user);
     if ((user.token ?? '').isNotEmpty) {
       await _store.setToken(user.token!);
@@ -335,6 +387,11 @@ class ChatComponentController {
   Future<void> _initializeRuntime() async {
     final user = state.value.user;
     if (user == null) return;
+    // A suspended or archived account never connects (web accountBlockedGate).
+    if (_apiClient.accountBlocked != null) {
+      state.value = state.value.copyWith(isLoading: false, globalLoading: false);
+      return;
+    }
 
     final xmppUsername =
         user.xmppUsername ?? user.walletAddress ?? user.username;
@@ -379,6 +436,8 @@ class ChatComponentController {
       _log(ChatLogLevel.error, ChatLogCategory.xmpp, error.toString());
       _xmppAuthRecovery = _recoverXmppAuth(xmpp);
     };
+    xmpp.hasSendsAwaitingEcho = _hasSendsAwaitingEcho;
+    xmpp.onRawMessage = _notifyXmppEvent;
     xmpp.onMessage = _handleIncomingMessage;
     xmpp.onEdit = _handleEdit;
     xmpp.onDelete = _handleDelete;
@@ -387,6 +446,7 @@ class ChatComponentController {
     _wireMessaging(xmpp);
     _wireRoomEvents(xmpp);
     _wireCalls(xmpp);
+    _wireSafety(xmpp);
 
     await xmpp.connect();
     await _awaitXmppAuthRecovery();
@@ -402,6 +462,7 @@ class ChatComponentController {
     }
 
     state.value = state.value.copyWith(rooms: rooms);
+    await _hydrateBlockedUsers();
     final roomJids = _roomJids();
     if (roomJids.isNotEmpty) {
       await xmpp.sendPresenceToRooms(roomJids);
@@ -465,6 +526,7 @@ class ChatComponentController {
     await markRoomViewed(normalized);
     _recalculateUnread();
     _scheduleMarkRead(normalized);
+    watchSuspendedPeers(roomJid: normalized);
   }
 
   String _newMessageId(String prefix) {
@@ -503,7 +565,7 @@ class ChatComponentController {
       isReply: isReply,
       showInChannel: !isReply || showInChannel,
       mainMessage: isReply ? mainMessage : null,
-      langSource: _langSource,
+      langSource: _outgoingLangSource,
     );
     _appendPendingMessage(pending);
     _pendingHeap.add(
@@ -517,7 +579,8 @@ class ChatComponentController {
       ),
     );
     _setPendingSendState(messageId, roomJid);
-    _armWatchdog(messageId, roomJid, kTextPendingWatchdog);
+    _awaitingEcho[messageId] = now;
+    _armTextWatchdog(messageId, roomJid);
     promoteRoomHistory(roomJid);
     _enqueueText(
       messageId,
@@ -550,7 +613,7 @@ class ChatComponentController {
           isReply: isReply,
           showInChannel: showInChannel,
           mainMessage: mainMessage,
-          langSource: _langSource ?? 'en',
+          langSource: _outgoingLangSource,
         );
         return true;
       },
@@ -571,7 +634,7 @@ class ChatComponentController {
     );
   }
 
-  void _enqueueMedia(
+  Future<bool> _enqueueMedia(
     String messageId,
     String roomJid,
     String mediaUrl,
@@ -580,7 +643,7 @@ class ChatComponentController {
     List<Map<String, dynamic>> files = const <Map<String, dynamic>>[],
     String? caption,
   }) {
-    unawaited(_sendQueue.enqueue(
+    return _sendQueue.enqueue(
       id: messageId,
       roomJid: roomJid,
       task: () async {
@@ -597,7 +660,7 @@ class ChatComponentController {
         );
         return true;
       },
-    ));
+    );
   }
 
   /// Re-sends a failed message with the same id, like web resendMessage
@@ -607,15 +670,21 @@ class ChatComponentController {
         .where((e) => e.messageId == messageId && e.roomJid == roomJid)
         .firstOrNull;
     if (item == null) return;
+    if (messageById(roomJid, messageId)?.failedReason == 'peer-suspended') {
+      return;
+    }
     _updateMessage(
-        roomJid, messageId, (m) => m.copyWith(failed: false, pending: true));
-    _armWatchdog(
-      messageId,
       roomJid,
-      item.kind == _HeapKind.text
-          ? kTextPendingWatchdog
-          : kMediaPendingWatchdog,
+      messageId,
+      (m) => m.copyWith(failed: false, pending: true, clearFailedReason: true),
     );
+    if (item.kind == _HeapKind.text) {
+      _awaitingEcho[messageId] = DateTime.now().millisecondsSinceEpoch;
+      _watchdogExtended.remove(messageId);
+      _armTextWatchdog(messageId, roomJid);
+    } else {
+      _armWatchdog(messageId, roomJid, kMediaPendingWatchdog);
+    }
     if (item.kind == _HeapKind.text) {
       _enqueueText(
         messageId,
@@ -626,7 +695,7 @@ class ChatComponentController {
         mainMessage: item.mainMessage,
       );
     } else {
-      _enqueueMedia(
+      unawaited(_enqueueMedia(
         messageId,
         roomJid,
         item.mediaUrl ?? '',
@@ -634,7 +703,7 @@ class ChatComponentController {
         item.file ?? const <String, dynamic>{},
         files: item.files,
         caption: item.caption,
-      );
+      ));
     }
   }
 
@@ -642,12 +711,99 @@ class ChatComponentController {
     _pendingWatchdogs.remove(messageId)?.cancel();
     _pendingWatchdogs[messageId] = Timer(timeout, () {
       _pendingWatchdogs.remove(messageId);
-      _updateMessage(roomJid, messageId, (m) {
-        if (!m.pending) return m;
-        return m.copyWith(pending: false, failed: true);
-      });
-      _recalculateUnread();
+      if (messageById(roomJid, messageId)?.pending != true) return;
+      _failSend(messageId, roomJid, 'Send timed out');
     });
+  }
+
+  /// RN D2 watchdog: every 10 s while pending, resend with the same id;
+  /// fail when offline twice in a row or after 60 s without an echo.
+  void _armTextWatchdog(String messageId, String roomJid) {
+    _pendingWatchdogs.remove(messageId)?.cancel();
+    _pendingWatchdogs[messageId] = Timer(kTextPendingWatchdog, () {
+      _pendingWatchdogs.remove(messageId);
+      final m = messageById(roomJid, messageId);
+      if (_disposed || m == null || !m.pending || m.failed) {
+        _awaitingEcho.remove(messageId);
+        _watchdogExtended.remove(messageId);
+        return;
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final step = textWatchdogStep(
+        online: _xmpp?.state == ChatConnectionState.online,
+        extended: _watchdogExtended.contains(messageId),
+        ageMs: now - (_awaitingEcho[messageId] ?? now),
+      );
+      switch (step) {
+        case TextWatchdogStep.extend:
+          _watchdogExtended.add(messageId);
+          _armTextWatchdog(messageId, roomJid);
+        case TextWatchdogStep.failOffline:
+          _failSend(messageId, roomJid, 'Send failed: no live connection');
+        case TextWatchdogStep.failTimeout:
+          _failSend(
+              messageId, roomJid, 'Send timed out: no answer to resends');
+          _xmpp?.forceReconnect();
+        case TextWatchdogStep.resend:
+          _watchdogExtended.remove(messageId);
+          final item = _pendingHeap
+              .where((e) => e.messageId == messageId)
+              .firstOrNull;
+          if (item == null) return;
+          _enqueueText(
+            messageId,
+            roomJid,
+            item.text ?? '',
+            isReply: item.isReply,
+            showInChannel: item.showInChannel,
+            mainMessage: item.mainMessage,
+          );
+          _armTextWatchdog(messageId, roomJid);
+      }
+    });
+  }
+
+  bool _hasSendsAwaitingEcho() {
+    final cutoff = DateTime.now().millisecondsSinceEpoch -
+        kAwaitingEchoMaxAge.inMilliseconds;
+    _awaitingEcho.removeWhere((_, at) => at < cutoff);
+    return _awaitingEcho.isNotEmpty;
+  }
+
+  /// Stops every retry of a send: no watchdog, no queued replay.
+  void _forgetSend(String messageId) {
+    _pendingWatchdogs.remove(messageId)?.cancel();
+    _sendQueue.remove(messageId);
+    _awaitingEcho.remove(messageId);
+    _watchdogExtended.remove(messageId);
+  }
+
+  /// Marks a send failed ("tap to retry") and tells the host. A late echo
+  /// still flips it to delivered.
+  void _failSend(String messageId, String roomJid, String reason) {
+    _forgetSend(messageId);
+    _updateMessage(roomJid, messageId, (m) {
+      if (m.failed) return m;
+      return m.copyWith(pending: false, failed: true, failedReason: reason);
+    });
+    _clearPendingSendState(messageId);
+    _recalculateUnread();
+    _log(ChatLogLevel.warn, ChatLogCategory.messages,
+        'Send failed id=$messageId room=$roomJid: $reason');
+    _fireMessageFailed(roomJid, messageId, reason);
+  }
+
+  void _fireMessageFailed(String roomJid, String messageId, String error) {
+    try {
+      config.eventHandlers?.onMessageFailed?.call(ChatMessageFailedEvent(
+        roomJid: roomJid,
+        messageId: messageId,
+        error: error,
+      ));
+    } catch (e) {
+      _log(ChatLogLevel.warn, ChatLogCategory.system,
+          'onMessageFailed threw: $e');
+    }
   }
 
   Future<void> setTyping(String roomJid, bool isTyping) async {
@@ -783,6 +939,8 @@ class ChatComponentController {
   Future<void> recoverPendingHeap() async {
     final snapshot = List<_PendingHeapItem>.from(_pendingHeap);
     for (final item in snapshot) {
+      // A failed send waits for a tap on Retry, never a silent replay.
+      if (messageById(item.roomJid, item.messageId)?.failed == true) continue;
       if (item.kind == _HeapKind.text) {
         _enqueueText(
           item.messageId,
@@ -793,7 +951,7 @@ class ChatComponentController {
           mainMessage: item.mainMessage,
         );
       } else {
-        _enqueueMedia(
+        unawaited(_enqueueMedia(
           item.messageId,
           item.roomJid,
           item.mediaUrl ?? '',
@@ -801,7 +959,7 @@ class ChatComponentController {
           item.file ?? const <String, dynamic>{},
           files: item.files,
           caption: item.caption,
-        );
+        ));
       }
     }
   }
@@ -836,6 +994,12 @@ class ChatComponentController {
       t.cancel();
     }
     _pendingWatchdogs.clear();
+    _awaitingEcho.clear();
+    _watchdogExtended.clear();
+    _bufferedTranslations.clear();
+    _onDemand.reset();
+    _ts.reset();
+    _blockedHydratedFor = null;
     for (final room in _typers.values) {
       for (final entry in room.values) {
         entry.$2.cancel();
@@ -847,6 +1011,7 @@ class ChatComponentController {
     _disposeJumpRuntime();
     _disposeRoomsRuntime();
     _disposeCallsRuntime();
+    _disposeBookingRuntime();
   }
 
   void _appendPendingMessage(ChatMessage message) {
@@ -891,6 +1056,7 @@ class ChatComponentController {
   }
 
   void _handleIncomingMessage(ChatMessage incoming) {
+    incoming = _takeBufferedTranslation(incoming);
     final map = <String, List<ChatMessage>>{...state.value.messagesByRoom};
     final roomMessages = <ChatMessage>[
       ...(map[incoming.roomJid] ?? <ChatMessage>[]),
@@ -916,7 +1082,7 @@ class ChatComponentController {
       acked = incoming.copyWith(user: local.user);
       roomMessages[pendingIndex] = acked;
       _pendingHeap.removeWhere((item) => item.messageId == local.xmppId);
-      _pendingWatchdogs.remove(local.xmppId)?.cancel();
+      _forgetSend(local.xmppId!);
       _clearPendingSendState(local.xmppId!);
     } else {
       final dupIndex = roomMessages.indexWhere(
@@ -957,12 +1123,77 @@ class ChatComponentController {
     _afterIncomingMessage(incoming, wasOwnEcho: acked != null);
   }
 
+  /// T2: the edit carries the new text's translations (or a pending mark);
+  /// the old ones belonged to the old text and are dropped.
   void _handleEdit(ParsedEdit edit) {
-    _updateMessage(
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _updateMessageEverywhere(
       edit.roomJid,
-      edit.targetId,
-      (m) => m.copyWith(text: edit.text, isEdited: true),
+      <String>{edit.targetId},
+      (m) => m.copyWith(
+        text: edit.text,
+        isEdited: true,
+        translations: edit.translations ?? const <String, String>{},
+        translationPending: edit.translationPending,
+        translationPendingSince: edit.translationPending ? now : null,
+        clearTranslationPendingSince: !edit.translationPending,
+      ),
     );
+  }
+
+  /// Applies [update] to every copy of a message (live list and jump
+  /// window) whose `id` or `xmppId` is in [ids]. Returns true on a match.
+  bool _updateMessageEverywhere(
+    String roomJid,
+    Set<String> ids,
+    ChatMessage Function(ChatMessage message) update,
+  ) =>
+      _updateMessagesWhere(
+        roomJid,
+        (m) => ids.contains(m.id) || (m.xmppId != null && ids.contains(m.xmppId)),
+        update,
+      );
+
+  /// Like [_updateMessageEverywhere] for every message matching [test].
+  bool _updateMessagesWhere(
+    String roomJid,
+    bool Function(ChatMessage message) test,
+    ChatMessage Function(ChatMessage message) update,
+  ) {
+    if (_disposed) return false;
+    var matched = false;
+    List<ChatMessage>? apply(List<ChatMessage>? list) {
+      if (list == null) return null;
+      var changed = false;
+      final next = list.map((m) {
+        if (test(m)) {
+          changed = true;
+          return update(m);
+        }
+        return m;
+      }).toList();
+      if (changed) matched = true;
+      return changed ? next : null;
+    }
+
+    final live = apply(state.value.messagesByRoom[roomJid]);
+    final window = apply(state.value.jumpWindowByRoom[roomJid]);
+    if (live == null && window == null) return false;
+    state.value = state.value.copyWith(
+      messagesByRoom: live == null
+          ? null
+          : <String, List<ChatMessage>>{
+              ...state.value.messagesByRoom,
+              roomJid: live,
+            },
+      jumpWindowByRoom: window == null
+          ? null
+          : <String, List<ChatMessage>>{
+              ...state.value.jumpWindowByRoom,
+              roomJid: window,
+            },
+    );
+    return matched;
   }
 
   void _handleDelete(ParsedDelete delete) {
@@ -1071,7 +1302,7 @@ class ChatComponentController {
     final updatedRooms = state.value.rooms.map((room) {
       final messages =
           (state.value.messagesByRoom[room.jid] ?? const <ChatMessage>[])
-              .where((m) => !m.isDeleted)
+              .where((m) => !m.isDeleted && !isBlockedSender(m))
               .toList();
       final unread = _unreadService.computeUnreadForRoom(
         room: room,
@@ -1086,6 +1317,31 @@ class ChatComponentController {
       );
     }).toList();
     state.value = state.value.copyWith(rooms: updatedRooms);
+    _syncAppBadge(updatedRooms);
+  }
+
+  int? _lastBadge;
+
+  /// RN appBadge: the unread total to the host's badge hook, when changed.
+  void _syncAppBadge(List<ChatRoom> rooms) {
+    final push = config.pushNotifications;
+    final hook = push?.onAppBadge;
+    if (hook == null || push?.syncAppBadge == false) return;
+    final total = rooms.fold<int>(0, (sum, r) => sum + r.unreadCount);
+    if (total == _lastBadge) return;
+    _lastBadge = total;
+    try {
+      hook(total);
+    } catch (e) {
+      _log(ChatLogLevel.warn, ChatLogCategory.system, 'onAppBadge threw: $e');
+    }
+  }
+
+  /// Call when the app returns to the foreground: a push may have changed
+  /// the badge, so it is set again.
+  void resyncAppBadge() {
+    _lastBadge = null;
+    _syncAppBadge(state.value.rooms);
   }
 
   void _log(ChatLogLevel level, ChatLogCategory category, String message) {
@@ -1111,8 +1367,11 @@ class ChatComponentController {
     _push.dispose();
     _xmpp?.disconnect();
     _resetRuntimeState();
+    _ts.dispose();
+    _disposeLiveConfig();
     _logController.close();
     state.dispose();
+    liveConfig.dispose();
   }
 
   /// Sends ONE message carrying every file in [files], in pick order, like
@@ -1130,26 +1389,36 @@ class ChatComponentController {
     final user = state.value.user;
     if (user == null) return;
 
+    final messageId = _newMessageId('send-media-message');
     final picked = files.take(kMaxAttachmentsPerMessage).toList();
     final results = List<Map<String, dynamic>>.filled(
       picked.length,
       const <String, dynamic>{},
     );
-    for (var start = 0; start < picked.length; start += kMediaUploadConcurrency) {
-      final end = min(start + kMediaUploadConcurrency, picked.length);
-      await Future.wait(<Future<void>>[
-        for (var i = start; i < end; i++)
-          _mediaUploads
-              .uploadFile(
-                roomJid: roomJid,
-                bytes: picked[i].bytes,
-                filename: picked[i].filename,
-                mimeType: picked[i].mimeType,
-              )
-              .then((raw) {
-                results[i] = raw;
-              }),
-      ]);
+    try {
+      for (var start = 0;
+          start < picked.length;
+          start += kMediaUploadConcurrency) {
+        final end = min(start + kMediaUploadConcurrency, picked.length);
+        await Future.wait(<Future<void>>[
+          for (var i = start; i < end; i++)
+            _mediaUploads
+                .uploadFile(
+                  roomJid: roomJid,
+                  bytes: picked[i].bytes,
+                  filename: picked[i].filename,
+                  mimeType: picked[i].mimeType,
+                )
+                .then((raw) {
+                  results[i] = raw;
+                }),
+        ]);
+      }
+    } on UploadBlockedException {
+      // Nothing was shown yet (the bubble appears after the upload), so
+      // there is no message to withdraw; the host still hears about it.
+      _fireMessageFailed(roomJid, messageId, UploadBlockedException.code);
+      rethrow;
     }
 
     final head = results.first;
@@ -1158,9 +1427,13 @@ class ChatComponentController {
       throw Exception('Media upload returned empty location');
     }
     final mimeType = picked.first.mimeType;
-    final trimmedCaption = caption?.trim() ?? '';
+    final fullCaption = caption?.trim() ?? '';
+    // Web captionMode: `separate` (default) sends the caption as its own
+    // text once the media send settled; `inline` puts it on the media.
+    final inline = config.attachments?.captionMode == 'inline';
+    final trimmedCaption = inline ? fullCaption : '';
+    final sensitive = sensitiveOfUploads(results);
 
-    final messageId = _newMessageId('send-media-message');
     final now = DateTime.now().millisecondsSinceEpoch;
     final pending = ChatMessage(
       id: messageId,
@@ -1177,6 +1450,8 @@ class ChatComponentController {
       attachments: results.map(attachmentFromUploadResult).toList(),
       data: <String, String>{
         if (trimmedCaption.isNotEmpty) 'caption': trimmedCaption,
+        if (sensitive != null) 'isSensitive': 'true',
+        if ((sensitive ?? '').isNotEmpty) 'sensitiveCategory': sensitive!,
       },
     );
     _appendPendingMessage(pending);
@@ -1194,7 +1469,7 @@ class ChatComponentController {
     _setPendingSendState(messageId, roomJid);
     _armWatchdog(messageId, roomJid, kMediaPendingWatchdog);
     promoteRoomHistory(roomJid);
-    _enqueueMedia(
+    final sent = _enqueueMedia(
       messageId,
       roomJid,
       mediaUrl,
@@ -1203,6 +1478,9 @@ class ChatComponentController {
       files: results,
       caption: trimmedCaption.isEmpty ? null : trimmedCaption,
     );
+    if (!inline && fullCaption.isNotEmpty) {
+      unawaited(sent.whenComplete(() => sendText(roomJid, fullCaption)));
+    }
   }
 
   /// A refresh response carried a new `fileToken`: keep it in secure storage

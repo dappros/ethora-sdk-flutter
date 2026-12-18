@@ -27,6 +27,10 @@ extension ChatControllerPush on ChatComponentController {
   /// Opens the room the push points at; when the room list does not have it
   /// yet it stays pending for 5 minutes. Call pushes go to [onCallPush].
   Future<PushPayloadOutcome> handlePushPayload(Map<String, dynamic> data) {
+    // A scheduled-call reminder opens its pre-join panel, not just the room.
+    if (handleScheduledCallPush(data)) {
+      return Future<PushPayloadOutcome>.value(PushPayloadOutcome.scheduledCall);
+    }
     return _push.handlePushPayload(data);
   }
 
@@ -37,6 +41,14 @@ extension ChatControllerPush on ChatComponentController {
   /// Asks `pushNotifications.getPushTokens` again and registers the result
   /// (for example after the OS rotated the token).
   Future<void> refreshPushTokens() => _push.refreshPushTokens();
+
+  /// What push registration holds, with secrets cut to their tails (RN
+  /// getPushDiagnostics).
+  Future<Map<String, Object?>> getPushDiagnostics() => _push.diagnostics();
+
+  /// This install's push device id (RN getPushDeviceId), for hosts that
+  /// register tokens themselves. Null when the device cannot keep one.
+  Future<String?> getPushDeviceId() => _push.deviceId();
 
   /// The user's own push switch (Settings toggle).
   bool get pushEnabledByUser => _push.manager.userEnabled;

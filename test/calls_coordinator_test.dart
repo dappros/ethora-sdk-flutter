@@ -71,9 +71,12 @@ void main() {
       expect(s.api.reports, contains('end:p1'));
     });
 
-    test('the callee not answering for 30 s cancels and reports the end',
+    test('no answer after the ring window shows No answer, sends no cancel',
         () async {
-      final s = Setup(outgoingTimeout: const Duration(milliseconds: 40));
+      final s = Setup(
+        outgoingTimeout: const Duration(milliseconds: 40),
+        resultDeliveryTimeout: Duration.zero,
+      );
       s.api.result = p2pCreated;
       await s.calls.startCall(s.host.rooms.first, CallKind.video);
       await s.settle();
@@ -81,9 +84,9 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 80));
       expect(s.state.phase, CallPhase.error);
-      expect(s.state.error, 'No answer - call timed out');
-      final cancelled = s.host.sentOfType('call-state').single;
-      expect(cancelled.getElement('data')!.getAttribute('state'), 'cancelled');
+      expect(s.state.error, 'No answer');
+      // the server publishes the missed outcome; no client cancel any more
+      expect(s.host.sentOfType('call-state'), isEmpty);
       expect(s.api.reports, contains('end:p1'));
       expect(s.calls.p2pController, isNull);
 
@@ -494,11 +497,12 @@ void main() {
       await s.settle();
       expect(s.sessions.single.params.url, 'wss://lk.example.com');
 
-      // Declining a livekit ring never uses the p2p decline report.
+      // Declining a 1:1 livekit ring reports it too, so the server ends
+      // the LiveKit room and tells the caller (DPP-890 section 2.9).
       final t = Setup();
       t.lkToken();
       t.calls.declineIncoming();
-      expect(t.api.reports, isEmpty);
+      expect(t.api.reports, ['decline:l1']);
       expect(t.state.isIdle, isTrue);
     });
 

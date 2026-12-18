@@ -14,6 +14,9 @@ import 'rooms/room_info_sheet.dart';
 import 'rooms/room_list_view.dart';
 import 'search/message_search_page.dart';
 import 'settings/chat_settings_screen.dart';
+import 'account_blocked_notice.dart';
+import 'calls/booking/scheduled_call_views.dart';
+import 'rooms/room_ui.dart' show showChatSheet;
 
 /// Width from which the room list and the open chat sit side by side.
 const double kChatSplitBreakpoint = 720;
@@ -43,6 +46,31 @@ class _ChatComponentState extends State<ChatComponent> {
   /// Phone layout: the room list is a page of its own; false shows the chat.
   bool _phoneShowsList = true;
 
+  /// The widget's config with the controller's live look and layout keys
+  /// (live updates and the server look on top).
+  ChatComponentConfig get _config {
+    final live = widget.controller.config;
+    if (!identical(live, _liveSeen) || !identical(widget.config, _baseSeen)) {
+      _liveSeen = live;
+      _baseSeen = widget.config;
+      _merged = widget.config.withVisualFrom(live);
+    }
+    return _merged!;
+  }
+
+  ChatComponentConfig? _liveSeen;
+  ChatComponentConfig? _baseSeen;
+  ChatComponentConfig? _merged;
+
+  @override
+  void didUpdateWidget(ChatComponent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A new host config on a mounted chat applies its look at once.
+    if (!identical(oldWidget.config, widget.config)) {
+      widget.controller.updateConfig(widget.config);
+    }
+  }
+
   ChatTheme? _theme;
   ChatStrings? _strings;
   String? _themeKey;
@@ -51,6 +79,10 @@ class _ChatComponentState extends State<ChatComponent> {
   @override
   void initState() {
     super.initState();
+
+    if (!identical(widget.config, widget.controller.config)) {
+      widget.controller.updateConfig(widget.config);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.controller.initialize();
     });
@@ -58,6 +90,7 @@ class _ChatComponentState extends State<ChatComponent> {
 
   @override
   void dispose() {
+
     _emailController.dispose();
     _passwordController.dispose();
     _jwtController.dispose();
@@ -65,7 +98,7 @@ class _ChatComponentState extends State<ChatComponent> {
   }
 
   ChatTheme _resolveTheme(BuildContext context) {
-    final config = widget.config;
+    final config = _config;
     final platform = MediaQuery.platformBrightnessOf(context);
     final key = '${config.colorScheme}|$platform|${identityHashCode(config.colors)}|'
         '${identityHashCode(config.typography)}';
@@ -82,10 +115,10 @@ class _ChatComponentState extends State<ChatComponent> {
   }
 
   ChatStrings _resolveStrings(ChatComponentState state) {
-    final locale = state.user?.appLanguage ?? widget.config.i18n?.locale;
-    final key = '$locale|${identityHashCode(widget.config.i18n?.strings)}';
+    final locale = state.user?.appLanguage ?? _config.i18n?.locale;
+    final key = '$locale|${identityHashCode(_config.i18n?.strings)}';
     if (_strings == null || _stringsKey != key) {
-      _strings = ChatStrings.resolve(locale, widget.config.i18n?.strings);
+      _strings = ChatStrings.resolve(locale, _config.i18n?.strings);
       _stringsKey = key;
     }
     return _strings!;
@@ -93,6 +126,13 @@ class _ChatComponentState extends State<ChatComponent> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<ChatComponentConfig>(
+      valueListenable: widget.controller.liveConfig,
+      builder: (context, _, __) => _buildThemed(context),
+    );
+  }
+
+  Widget _buildThemed(BuildContext context) {
     final theme = _resolveTheme(context);
     return ValueListenableBuilder<ChatComponentState>(
       valueListenable: widget.controller.state,
@@ -110,8 +150,11 @@ class _ChatComponentState extends State<ChatComponent> {
                   color: theme.bg,
                   child: CallOverlayHost(
                     controller: widget.controller,
-                    config: widget.config,
-                    child: _buildBody(context, state, strings, theme),
+                    config: _config,
+                    child: _PrejoinHost(
+                      controller: widget.controller,
+                      child: _buildBody(context, state, strings, theme),
+                    ),
                   ),
                 ),
               ),
@@ -128,6 +171,18 @@ class _ChatComponentState extends State<ChatComponent> {
     ChatStrings strings,
     ChatTheme theme,
   ) {
+    final blocked = state.accountBlocked;
+    if (blocked != null) {
+      final c = _config;
+      final ownLoginForm = c.defaultLogin == true &&
+          c.customLogin?.enabled != true &&
+          c.jwtLogin?.enabled != true &&
+          c.userLogin?.enabled != true;
+      return AccountBlockedNotice(
+        info: blocked,
+        onSignOut: ownLoginForm ? widget.controller.logout : null,
+      );
+    }
     if (state.isLoading && !state.isInitialized) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -192,7 +247,7 @@ class _ChatComponentState extends State<ChatComponent> {
   }
 
   Widget _buildChat(BuildContext context, ChatComponentState state) {
-    final config = widget.config;
+    final config = _config;
     final controller = widget.controller;
     final theme = ChatUiScope.of(context).theme;
     final room = _selectedRoom(state);
@@ -265,7 +320,7 @@ class _ChatComponentState extends State<ChatComponent> {
 
   List<Widget> _headerActions(BuildContext context, ChatRoom? room) {
     final ui = ChatUiScope.of(context);
-    final config = widget.config;
+    final config = _config;
     final controller = widget.controller;
     return <Widget>[
       if (room != null)
@@ -441,4 +496,55 @@ class _LoginCard extends StatelessWidget {
       ),
     );
   }
+}
+
+
+/// Shows the scheduled-call pre-join panel when the controller asks for it
+/// (deep link, reminder push). Lives inside the SDK's UI scope.
+class _PrejoinHost extends StatefulWidget {
+  const _PrejoinHost({required this.controller, required this.child});
+
+  final ChatComponentController controller;
+  final Widget child;
+
+  @override
+  State<_PrejoinHost> createState() => _PrejoinHostState();
+}
+
+class _PrejoinHostState extends State<_PrejoinHost> {
+  String? _shown;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.scheduledCallPrejoin.addListener(_onPrejoin);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.scheduledCallPrejoin.removeListener(_onPrejoin);
+    super.dispose();
+  }
+
+  void _onPrejoin() {
+    final p = widget.controller.scheduledCallPrejoin.value;
+    if (p == null || !mounted || _shown == p.slug) return;
+    _shown = p.slug;
+    showChatSheet<void>(
+      context,
+      builder: (_) => ValueListenableBuilder<ScheduledCallPrejoin?>(
+        valueListenable: widget.controller.scheduledCallPrejoin,
+        builder: (context, value, _) => ScheduledCallPrejoinView(
+          controller: widget.controller,
+          prejoin: value ?? p,
+        ),
+      ),
+    ).whenComplete(() {
+      _shown = null;
+      widget.controller.closeScheduledCallPrejoin();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

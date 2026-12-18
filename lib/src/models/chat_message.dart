@@ -18,6 +18,20 @@ class ChatReaction {
   final String? ts;
 }
 
+/// A message's own moderation state (`<moderation xmlns="urn:ethora:moderation">`).
+class ChatModeration {
+  const ChatModeration({required this.action, this.category, this.by});
+
+  /// `blur`, `hidden` or `deleted`.
+  final String action;
+
+  /// `toxicity`, `pii`, `phi`, `suspension`, ...
+  final String? category;
+
+  /// `auto` or `moderator`.
+  final String? by;
+}
+
 class ChatMessage {
   const ChatMessage({
     required this.id,
@@ -45,6 +59,11 @@ class ChatMessage {
     this.attachments = const <Map<String, String>>[],
     this.data = const <String, String>{},
     this.receivedBy = const <String, int>{},
+    this.failedReason,
+    this.translationPending = false,
+    this.translationPendingSince,
+    this.moderation,
+    this.senderMasked = false,
   });
 
   /// Archive id (MAM `<result id>` or `<stanza-id id>`), falling back to the
@@ -92,6 +111,22 @@ class ChatMessage {
   /// Mirrors web `message.receivedBy`.
   final Map<String, int> receivedBy;
 
+  /// Why a send failed (`peer-suspended`, `Server rejected ...`), session only.
+  final String? failedReason;
+
+  /// The server marked the message `<translation-pending/>` (async mode) or
+  /// an on-demand request is running. Session only, never persisted.
+  final bool translationPending;
+
+  /// When the pending mark was set (epoch ms), session only.
+  final int? translationPendingSince;
+
+  /// Moderation state of this message, null when none.
+  final ChatModeration? moderation;
+
+  /// The sender's account was suspended: shown as "Suspended account".
+  final bool senderMasked;
+
   ChatMessage copyWith({
     String? id,
     String? roomJid,
@@ -118,6 +153,14 @@ class ChatMessage {
     List<Map<String, String>>? attachments,
     Map<String, String>? data,
     Map<String, int>? receivedBy,
+    String? failedReason,
+    bool clearFailedReason = false,
+    bool? translationPending,
+    int? translationPendingSince,
+    bool clearTranslationPendingSince = false,
+    ChatModeration? moderation,
+    bool clearModeration = false,
+    bool? senderMasked,
   }) {
     return ChatMessage(
       id: id ?? this.id,
@@ -145,6 +188,14 @@ class ChatMessage {
       attachments: attachments ?? this.attachments,
       data: data ?? this.data,
       receivedBy: receivedBy ?? this.receivedBy,
+      failedReason:
+          clearFailedReason ? null : (failedReason ?? this.failedReason),
+      translationPending: translationPending ?? this.translationPending,
+      translationPendingSince: clearTranslationPendingSince
+          ? null
+          : (translationPendingSince ?? this.translationPendingSince),
+      moderation: clearModeration ? null : (moderation ?? this.moderation),
+      senderMasked: senderMasked ?? this.senderMasked,
     );
   }
 }

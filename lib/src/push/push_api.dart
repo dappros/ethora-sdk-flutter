@@ -51,6 +51,28 @@ bool _isUnknownFieldError(Object error) =>
     error.statusCode == 422 &&
     RegExp('not allowed', caseSensitive: false).hasMatch(error.body);
 
+bool _mentions(Object error, String field) =>
+    error is ApiException &&
+    error.statusCode == 422 &&
+    RegExp(field, caseSensitive: false).hasMatch(error.body);
+
+/// API servers that refused `deviceId` this launch.
+final Set<String> _deviceIdRefusedBy = <String>{};
+
+/// Push language (web resolvePushLanguage): reader locale, else UI locale,
+/// else the chat language; trimmed, null when empty.
+String? resolvePushLanguage({
+  String? readerLocale,
+  String? uiLocale,
+  String? chatLanguage,
+}) {
+  for (final v in <String?>[readerLocale, uiLocale, chatLanguage]) {
+    final t = (v ?? '').trim();
+    if (t.isNotEmpty) return t;
+  }
+  return null;
+}
+
 /// REST calls for push registration (RN `push.api.ts`).
 class PushApi {
   PushApi({
@@ -65,42 +87,54 @@ class PushApi {
   final http.Client _gateway;
   final String Function() _deviceType;
 
-  /// `POST /v1/push/subscription/{appId}`. A backend that predates
-  /// `tokenType` still delivers to apns / fcm tokens, so a 422 "not allowed"
-  /// is retried once without it.
+  /// `POST /v1/push/subscription/{appId}` with `language` and the install's
+  /// `deviceId` (the server replaces this install's earlier token). A server
+  /// that predates a field answers 422: `deviceId` is dropped (and not sent
+  /// to that server again this launch), then `language`, then `tokenType`
+  /// (apns / fcm still deliver without it).
   Future<void> register({
     required String appId,
     required String token,
     required PushTokenType tokenType,
+    String? language,
+    String? deviceId,
+    String server = '',
   }) async {
     final path = '/v1/push/subscription/${Uri.encodeComponent(appId)}';
-    final deviceType = _deviceType();
-    try {
-      await _api.post(
-        path,
-        body: <String, dynamic>{
-          'registrationToken': token,
-          'deviceType': deviceType,
-          'tokenType': tokenType.wire,
-        },
-      );
-      return;
-    } catch (error) {
-      final canDowngrade = tokenType != PushTokenType.apnsVoip;
-      if (!(canDowngrade && _isUnknownFieldError(error))) {
-        throw _toRegistrationError(error, 'Push registration');
+    var sendType = true;
+    var sendLanguage = (language ?? '').isNotEmpty;
+    var sendDevice =
+        (deviceId ?? '').isNotEmpty && !_deviceIdRefusedBy.contains(server);
+    for (var attempt = 0;; attempt++) {
+      try {
+        await _api.post(
+          path,
+          body: <String, dynamic>{
+            'registrationToken': token,
+            'deviceType': _deviceType(),
+            if (sendType) 'tokenType': tokenType.wire,
+            if (sendLanguage) 'language': language,
+            if (sendDevice) 'deviceId': deviceId,
+          },
+        );
+        return;
+      } catch (error) {
+        if (attempt >= 3) throw _toRegistrationError(error, 'Push registration');
+        if (sendDevice && _mentions(error, 'deviceId')) {
+          sendDevice = false;
+          _deviceIdRefusedBy.add(server);
+        } else if (sendLanguage &&
+            _isUnknownFieldError(error) &&
+            _mentions(error, 'language')) {
+          sendLanguage = false;
+        } else if (sendType &&
+            tokenType != PushTokenType.apnsVoip &&
+            _isUnknownFieldError(error)) {
+          sendType = false;
+        } else {
+          throw _toRegistrationError(error, 'Push registration');
+        }
       }
-    }
-    try {
-      await _api.post(
-        path,
-        body: <String, dynamic>{
-          'registrationToken': token,
-          'deviceType': deviceType,
-        },
-      );
-    } catch (error) {
-      throw _toRegistrationError(error, 'Push registration');
     }
   }
 

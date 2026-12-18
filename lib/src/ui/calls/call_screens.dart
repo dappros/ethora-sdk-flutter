@@ -11,6 +11,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import '../../calls/call_display.dart';
 import '../../calls/call_mode.dart';
 import '../../calls/call_state.dart';
+import '../../calls/call_timing.dart';
 import '../../calls/livekit_room_session.dart';
 import '../../calls/livekit_session_port.dart';
 import '../../calls/p2p/p2p_call_controller.dart';
@@ -185,6 +186,8 @@ class _CallRingScreenState extends State<CallRingScreen>
     final theme = scope.theme;
     final state = widget.state;
     final isError = state.phase == CallPhase.error;
+    // "No answer" is an outcome, not a failure: shown as the status.
+    final noAnswer = isError && state.error == kCallNoAnswerMessage;
     final incoming = state.isRingingIncoming;
 
     final header = incoming
@@ -207,7 +210,9 @@ class _CallRingScreenState extends State<CallRingScreen>
                     ? 'Incoming audio call'
                     : 'Incoming video call',
               ))
-        : isError
+        : noAnswer
+            ? callText(strings, 'call.noAnswer', 'No answer')
+            : isError
             ? callText(strings, 'call.failed', 'Call failed')
             : state.phase == CallPhase.connecting
                 ? callText(strings, 'call.connecting', 'Connecting...')
@@ -229,7 +234,7 @@ class _CallRingScreenState extends State<CallRingScreen>
           'room': state.roomName!,
         },
       );
-    } else if (isError) {
+    } else if (isError && !noAnswer) {
       subtitle = callText(strings, 'call.tryAgain', 'Please try again later');
     }
 
@@ -308,7 +313,8 @@ class _CallRingScreenState extends State<CallRingScreen>
                   ),
                 ],
               ),
-              if (isError && (state.error ?? '').isNotEmpty) ...<Widget>[
+              if (isError && !noAnswer && (state.error ?? '').isNotEmpty)
+                ...<Widget>[
                 const SizedBox(height: 16),
                 Container(
                   width: double.infinity,

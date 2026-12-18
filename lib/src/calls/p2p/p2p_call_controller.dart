@@ -13,6 +13,7 @@
 import 'dart:async';
 
 import '../call_mode.dart';
+import '../call_timing.dart';
 import 'p2p_ice_policy.dart';
 import 'p2p_negotiator.dart';
 import 'p2p_ports.dart';
@@ -100,12 +101,16 @@ class P2PCallParams {
 
 class P2PCallEvents {
   const P2PCallEvents({
+    this.onAnswerReceived,
     this.onNegotiated,
     this.onConnected,
     this.onRemoteEnd,
     this.onFailed,
     this.onDisposed,
   });
+
+  /// Caller: the first answer arrived (fired once, before negotiation ends).
+  final void Function()? onAnswerReceived;
 
   /// The offer/answer exchange completed: media is now negotiating.
   final void Function()? onNegotiated;
@@ -131,7 +136,7 @@ class P2PTimings {
     // callee that was still reconnecting (woken by push) missed the first
     // copy, and the stanzas are not stored for later. Duplicates are no-ops
     // there.
-    this.offerResendMs = const <int>[4000, 10000],
+    this.offerResendMs = kP2pOfferResendMs,
   });
 
   final int connectTimeoutMs;
@@ -634,9 +639,37 @@ class P2PCallController {
     );
   }
 
-  bool _remoteVideoLive() => _remoteTracks.any(
+  bool _remoteVideoLive() =>
+      !_remoteVideoStalled &&
+      _remoteTracks.any(
         (t) => t.kind == 'video' && t.isLive && !t.isMuted && t.enabled,
       );
+
+  // Web 76a30fd3: 1 s getStats poll; two polls without a new decoded frame
+  // mean the peer stopped sending video (avatar instead of a frozen frame).
+  bool _remoteVideoStalled = false;
+  int? _lastFramesDecoded;
+  int _framelessPolls = 0;
+
+  // Every _later timer is cancelled on dispose.
+  void _scheduleFramePoll() {
+    _later(() async {
+      final pc = _pc;
+      if (_disposed || pc == null) return;
+      final frames = await pc.inboundVideoFramesDecoded();
+      if (_disposed) return;
+      final last = _lastFramesDecoded;
+      final progressed = frames != null && (last == null || frames > last);
+      _lastFramesDecoded = frames ?? last;
+      _framelessPolls = progressed ? 0 : _framelessPolls + 1;
+      final stalled = _framelessPolls >= 2;
+      if (stalled != _remoteVideoStalled) {
+        _remoteVideoStalled = stalled;
+        _update((s) => s.copyWith(remoteVideoLive: _remoteVideoLive()));
+      }
+      _scheduleFramePoll();
+    }, 1000);
+  }
 
   // ---- negotiation ---------------------------------------------------------
 
@@ -690,6 +723,10 @@ class P2PCallController {
         case ApplyOffer():
           await _applyOffer(command);
         case ApplyAnswer():
+          if (!_answerReceived) {
+            _answerReceived = true;
+            _events.onAnswerReceived?.call();
+          }
           await pc.setRemoteDescription('answer', command.sdp);
           await _runCommands(_negotiator.markRemoteApplied());
           _onNegotiated();
@@ -728,6 +765,8 @@ class P2PCallController {
     _openCandidateGate();
     if (command.initial) _onNegotiated();
   }
+
+  bool _answerReceived = false;
 
   void _onNegotiated() {
     if (_negotiated || _disposed) return;
@@ -769,6 +808,7 @@ class P2PCallController {
       if (!_connectedOnce) {
         _connectedOnce = true;
         _events.onConnected?.call();
+        if (params.kind == CallKind.video) _scheduleFramePoll();
       }
       return;
     }

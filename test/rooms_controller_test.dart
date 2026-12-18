@@ -385,7 +385,8 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       final state = h.controller.state.value;
       expect(state.rooms.map((r) => r.jid), [_b]);
-      expect(state.selectedRoomJid, isNull);
+      // the open room moved to the first other room (web onRoomKicked)
+      expect(state.selectedRoomJid, _b);
       expect(events.single.type, ChatRoomEventType.kicked);
       expect(events.single.title, 'Alpha');
 

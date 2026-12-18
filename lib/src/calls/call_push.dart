@@ -21,6 +21,8 @@ class ParsedCallPush {
     required this.group,
     required this.livekitUrl,
     required this.exp,
+    this.expiresAt,
+    this.answerUntil,
   });
 
   final String? callId;
@@ -44,6 +46,12 @@ class ParsedCallPush {
 
   /// The JWT `exp` claim in epoch ms, null when there is no token or claim.
   final int? exp;
+
+  /// End of the ring window from the payload (epoch ms).
+  final int? expiresAt;
+
+  /// Last moment to offer Answer from the payload (epoch ms).
+  final int? answerUntil;
 }
 
 String _pick(Map<String, dynamic> data, List<String> keys) {
@@ -93,8 +101,9 @@ ParsedCallPush parseCallPush(Map<String, dynamic>? data) {
         ? null
         : _pick(d, const <String>['callId', 'callid', 'callID']),
     token: token,
+    // Server default: anything but an explicit `video` is an audio call.
     kind: callKindFromName(_pick(d, const <String>['callKind', 'kind'])) ??
-        CallKind.video,
+        CallKind.audio,
     roomBareName: roomRef.isEmpty ? null : roomRef.split('@').first,
     roomRef: roomRef.isEmpty ? null : roomRef,
     callerName: sanitizeCallName(
@@ -119,6 +128,8 @@ ParsedCallPush parseCallPush(Map<String, dynamic>? data) {
         isTrueishAttr(_pick(d, const <String>['group'])),
     livekitUrl: normalizeLivekitUrl(_pick(d, const <String>['livekitUrl'])),
     exp: exp is num ? exp.toInt() * 1000 : null,
+    expiresAt: positiveEpochMs(_pick(d, const <String>['expiresAt'])),
+    answerUntil: positiveEpochMs(_pick(d, const <String>['answerUntil'])),
   );
 }
 

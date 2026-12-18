@@ -1,5 +1,5 @@
 /// What [handlePushPayload] did with a tapped push.
-enum PushPayloadOutcome { call, room, pending, unknown }
+enum PushPayloadOutcome { call, room, pending, unknown, scheduledCall }
 
 const Set<String> _callPushTypes = <String>{
   'call',
@@ -49,6 +49,12 @@ bool isCallPush(Map<String, dynamic> data) {
           kind == 'video';
   return callId.isNotEmpty && hasCallField;
 }
+
+/// A reaction push (`type: reaction`): hosts show it silently and never as
+/// an in-app toast while the app is in front (web 251c5cda).
+bool isReactionPush(Map<String, dynamic> data) =>
+    (_firstText(data, const <String>['type', 'pushType']) ?? '').toLowerCase() ==
+    'reaction';
 
 /// The room a chat push points at: the first of `jid`, `chatJid`, `roomJid`,
 /// `roomJID`.

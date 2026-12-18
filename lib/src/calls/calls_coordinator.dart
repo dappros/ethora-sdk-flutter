@@ -31,6 +31,7 @@ import 'call_native_bridge.dart';
 import 'call_push.dart';
 import 'call_stanza.dart';
 import 'call_state.dart';
+import 'call_timing.dart';
 import 'call_token_router.dart';
 import 'call_tones.dart';
 import 'livekit_session_port.dart';
@@ -74,14 +75,13 @@ typedef P2PDepsFactory = P2PCallDeps Function({
   required void Function(String message, [Object? detail]) log,
 });
 
-/// How long a dial waits for the callee before it gives up (web
-/// OUTGOING_CALL_TIMEOUT_MS; matches the typical PSTN ring window).
-const Duration kOutgoingCallTimeout = Duration(seconds: 30);
+/// The ring window when the server did not say (`expiresAt`), DPP-890. The
+/// caller shows "No answer" [kCallResultDeliveryTimeoutMs] after it.
+const Duration kOutgoingCallTimeout = Duration(milliseconds: kCallRingTimeoutMs);
 
-/// An incoming ring nobody answers or cancels (a stale push, a caller whose
-/// cancel was lost) dismisses itself after this long. The caller gives up
-/// after 30 s, so this only ever fires for a ring that outlived its call.
-const Duration kIncomingRingTimeout = Duration(seconds: 60);
+/// The callee's ring window when the token carries no `expiresAt`; Answer
+/// stops [kCallAnswerBufferMs] before its end.
+const Duration kIncomingRingTimeout = Duration(milliseconds: kCallRingTimeoutMs);
 
 class CallsCoordinator extends ChangeNotifier {
   CallsCoordinator({
@@ -95,6 +95,9 @@ class CallsCoordinator extends ChangeNotifier {
     this.p2pSupported = true,
     this.outgoingTimeout = kOutgoingCallTimeout,
     this.incomingRingTimeout = kIncomingRingTimeout,
+    this.resultDeliveryTimeout =
+        const Duration(milliseconds: kCallResultDeliveryTimeoutMs),
+    this.answerBuffer = const Duration(milliseconds: kCallAnswerBufferMs),
     NativeCallUi? nativeUi,
     CallTonePlayer? tonePlayer,
     bool Function()? appResumed,
@@ -104,6 +107,7 @@ class CallsCoordinator extends ChangeNotifier {
         _now = now ?? (() => DateTime.now().millisecondsSinceEpoch),
         inbox = inbox ?? P2PSignalInbox(),
         kindHints = CallKindHints(now: now),
+        _handled = HandledCalls(now: now),
         _appResumed = appResumed ?? (() => true) {
     if (tonePlayer != null) {
       _tones = CallToneDriver(tonePlayer, log: host.log);
@@ -138,7 +142,14 @@ class CallsCoordinator extends ChangeNotifier {
   final bool p2pSupported;
   final Duration outgoingTimeout;
   final Duration incomingRingTimeout;
+
+  /// After the ring window, how long the caller waits for the server outcome.
+  final Duration resultDeliveryTimeout;
+
+  /// Answer stops this long before the ring window ends.
+  final Duration answerBuffer;
   final bool Function() _appResumed;
+  final HandledCalls _handled;
   CallToneDriver? _tones;
   CallNativeBridge? _native;
   final List<void Function()> _disposeHooks = <void Function()>[];
@@ -164,9 +175,9 @@ class CallsCoordinator extends ChangeNotifier {
   LiveKitSession? _lk;
   String? _lkKey;
   Timer? _dialTimer;
-  int? _dialTimerFor;
+  String? _dialTimerFor;
   Timer? _ringTimer;
-  int? _ringTimerFor;
+  String? _ringTimerFor;
   String? _ringingReportedFor;
   bool _syncing = false;
   bool _resync = false;
@@ -208,6 +219,7 @@ class CallsCoordinator extends ChangeNotifier {
     _ringingReportedFor = null;
     inbox.clear();
     kindHints.clear();
+    _handled.clear();
     if (!_state.isIdle) {
       _state = CallSessionState.idle;
       _native?.onStateChanged(_state);
@@ -445,6 +457,7 @@ class CallsCoordinator extends ChangeNotifier {
         group: result.group,
         livekitUrl: result.livekitUrl,
         iceServers: result.iceServers,
+        ringExpiresAt: result.expiresAt,
       ),
     );
   }
@@ -452,18 +465,32 @@ class CallsCoordinator extends ChangeNotifier {
   // ---- user actions -------------------------------------------------------
 
   void acceptIncoming() {
-    if (!_state.isRingingIncoming) return;
-    _set(_state.accepted(_now()));
+    final s = _state;
+    if (!s.isRingingIncoming) return;
+    // Too late to connect: the ring window is (nearly) over.
+    final until = s.answerUntil;
+    if (until != null && _now() >= until) return;
+    _markHandled(s);
+    _set(s.accepted(_now()));
   }
+
+  void _markHandled(CallSessionState s) => _handled.mark(
+      HandledCalls.keyOf(callId: s.callId, roomBareName: s.roomBareName));
+
+  bool _isHandled({String? callId, String? roomBareName}) => _handled.contains(
+      HandledCalls.keyOf(callId: callId, roomBareName: roomBareName));
 
   void declineIncoming() {
     final s = _state;
     if (s.isIdle) return;
+    _markHandled(s);
     _sendCurrentCallState(CallSignalState.declined);
-    // p2p has no LiveKit webhook: the server learns of the decline (and
-    // relays it to the caller) only from this report. Never sent for LiveKit
-    // calls, where a REST decline would act on the LiveKit room.
-    if (s.mode == CallMode.p2p) api.reportDeclined(s.callId);
+    // The server tears the call down (and tells a caller whose socket is
+    // gone) from this report: p2p and 1:1 LiveKit calls. A group call has no
+    // REST decline (one member declining does not end the room).
+    if (s.mode == CallMode.p2p || (!s.isGroup && (s.callId ?? '').isNotEmpty)) {
+      api.reportDeclined(s.callId);
+    }
     _endCall();
   }
 
@@ -546,12 +573,19 @@ class CallsCoordinator extends ChangeNotifier {
     switch (classified) {
       case CallStateStanza stanza:
         final data = stanza.data;
+        final attrs = <String, String>{
+          for (final a in data.attributes) a.name.local: a.value,
+        };
         final state =
             (data.getAttribute('state') ?? data.getAttribute('event') ?? '')
                 .toLowerCase();
-        final declinedInGroup =
-            state == 'declined' && isTrueishAttr(data.getAttribute('group'));
-        if (!declinedInGroup) _endForState(stanza);
+        final missed = isMissedCallState(attrs);
+        final declinedInGroup = state == 'declined' &&
+            isTrueishAttr(data.getAttribute('group')) &&
+            !missed;
+        if (!declinedInGroup) {
+          _endForState(stanza, overrideState: missed ? 'missed' : null);
+        }
         // Server call-logs (carry callerXmppUsername / durationMs) flow on to
         // the chat; bare client signalling frames are swallowed - they exist
         // only to tear the overlay down.
@@ -565,11 +599,14 @@ class CallsCoordinator extends ChangeNotifier {
       case CallDeclinedRelayStanza stanza:
         // In a group call one member declining must not end the call for
         // everybody. For 1:1 it is a terminal state, like a client `declined`.
-        if (isTrueishAttr(stanza.attr('group'))) {
+        final missed = isMissedCallState(<String, String>{
+          for (final a in stanza.data.attributes) a.name.local: a.value,
+        });
+        if (isTrueishAttr(stanza.attr('group')) && !missed) {
           host.log('[call] group member declined', stanza.attr('by'));
           return true;
         }
-        _endForState(stanza, overrideState: 'declined');
+        _endForState(stanza, overrideState: missed ? 'missed' : 'declined');
         return true;
       case CallRingingRelayStanza stanza:
         _onRingingRelay(stanza);
@@ -598,7 +635,17 @@ class CallsCoordinator extends ChangeNotifier {
               .trim(),
       hasLogData: callStateHasLogData(data),
     );
-    if (end) _endCall();
+    if (!end) return;
+    // The server's missed outcome of our own dial keeps the overlay up with
+    // "No answer" instead of closing it.
+    if (state.toLowerCase() == 'missed' &&
+        _state.isOutgoing &&
+        _state.phase != CallPhase.error) {
+      _set(_state.withError(kCallNoAnswerMessage, _now()));
+      return;
+    }
+    _markHandled(_state);
+    _endCall();
   }
 
   void _onInvite(CallInviteStanza stanza) {
@@ -694,10 +741,23 @@ class CallsCoordinator extends ChangeNotifier {
       kindHints: kindHints,
       p2pSupported: p2pSupported,
       nowMs: _now(),
+      ringWindowMs: incomingRingTimeout.inMilliseconds,
+      answerBufferMs: answerBuffer.inMilliseconds,
     );
+    if (plan.action == IncomingTokenAction.ring &&
+        _isHandled(callId: plan.callId, roomBareName: plan.roomBareName)) {
+      return;
+    }
     switch (plan.action) {
       case IncomingTokenAction.ignore:
         return;
+      case IncomingTokenAction.duplicateRing:
+        // Never restarts the ring; only an earlier deadline wins.
+        final until = plan.answerUntil;
+        final current = _state.answerUntil;
+        if (until != null && (current == null || until < current)) {
+          _set(_state.copyWith(answerUntil: until));
+        }
       case IncomingTokenAction.declineUnsupported:
         api.reportDeclined(plan.callId);
       case IncomingTokenAction.declineBusy:
@@ -715,6 +775,7 @@ class CallsCoordinator extends ChangeNotifier {
             token: plan.token,
             callId: plan.callId,
             livekitUrl: plan.livekitUrl,
+            ringExpiresAt: plan.ringExpiresAt,
             nowMs: _now(),
           ),
         );
@@ -741,6 +802,7 @@ class CallsCoordinator extends ChangeNotifier {
             livekitUrl: plan.livekitUrl,
             callerName: plan.callerName,
             callerXmppUsername: plan.callerXmppUsername,
+            answerUntil: plan.answerUntil,
             nowMs: _now(),
           ),
         );
@@ -772,6 +834,10 @@ class CallsCoordinator extends ChangeNotifier {
       return true;
     }
     if (!isP2P && push.token.isEmpty) return false;
+    // Accepted, declined or cancelled a moment ago: never ring again.
+    if (_isHandled(callId: callId, roomBareName: push.roomBareName)) {
+      return true;
+    }
 
     final roomBare = push.roomBareName;
     if (roomBare == null || roomBare.isEmpty) return false;
@@ -807,7 +873,13 @@ class CallsCoordinator extends ChangeNotifier {
       return true;
     }
 
-    if (isCallTokenExpired(push.exp, nowMs: _now())) {
+    final answerUntil = pushAnswerUntil(
+      receivedAt: _now(),
+      expiresAt: push.expiresAt,
+      answerUntil: push.answerUntil,
+      jwtExpMs: push.exp,
+    );
+    if (isCallTokenExpired(push.exp, nowMs: _now()) || answerUntil <= _now()) {
       if (accept) {
         _set(
           CallSessionState.incoming(
@@ -852,6 +924,7 @@ class CallsCoordinator extends ChangeNotifier {
         livekitUrl: push.livekitUrl,
         callerName: push.callerName,
         callerXmppUsername: push.callerXmppUsername,
+        answerUntil: answerUntil,
         nowMs: _now(),
       ),
     );
@@ -883,10 +956,13 @@ class CallsCoordinator extends ChangeNotifier {
       return;
     }
     // A push-only ring declined before the app had the call: tell the server
-    // (p2p; the LiveKit room needs no decline) so the caller stops waiting.
+    // (p2p and 1:1 LiveKit; a group has no REST decline) so the caller stops
+    // waiting even when our socket is not up.
     if (s.isIdle && looksLikeCallPush(extra)) {
       final push = parseCallPush(extra);
-      if (push.mode == CallMode.p2p) api.reportDeclined(push.callId ?? callId);
+      _handled.mark(HandledCalls.keyOf(
+          callId: push.callId ?? callId, roomBareName: push.roomBareName));
+      if (!push.group) api.reportDeclined(push.callId ?? callId);
     }
   }
 
@@ -932,16 +1008,27 @@ class CallsCoordinator extends ChangeNotifier {
 
     // Dial timeout: stop the dial UI sitting forever when no call-token is
     // ever broadcast (offline peer, backend error).
+    // Dial deadline (DPP-890): the end of the ring window (server
+    // `expiresAt`, else 60 s) plus the result delivery window. The server
+    // publishes the missed outcome itself, so no cancel is sent.
     final dialing = s.phase == CallPhase.requesting && s.isOutgoing;
+    final dialKey = '${s.startedAt}|${s.ringExpiresAt}';
     if (!dialing) {
       _dialTimer?.cancel();
       _dialTimer = null;
       _dialTimerFor = null;
-    } else if (_dialTimerFor != s.startedAt) {
+    } else if (_dialTimerFor != dialKey) {
       _dialTimer?.cancel();
-      _dialTimerFor = s.startedAt;
+      _dialTimerFor = dialKey;
       final startedAt = s.startedAt;
-      _dialTimer = Timer(outgoingTimeout, () {
+      final ringExpiresAt = s.ringExpiresAt;
+      final deadline = outgoingResultDeadline(
+        startedAt: startedAt ?? _now(),
+        ringExpiresAt: ringExpiresAt,
+        ringWindowMs: outgoingTimeout.inMilliseconds,
+        resultDeliveryMs: resultDeliveryTimeout.inMilliseconds,
+      );
+      _dialTimer = Timer(Duration(milliseconds: deadline - _now()), () {
         _dialTimer = null;
         final now = _state;
         if (_disposed ||
@@ -950,30 +1037,31 @@ class CallsCoordinator extends ChangeNotifier {
             now.startedAt != startedAt) {
           return;
         }
-        // A p2p callee has no server-driven timeout to dismiss its ring, so
-        // the caller cancels explicitly.
-        if (now.mode == CallMode.p2p) {
-          _sendCurrentCallState(CallSignalState.cancelled);
-        }
-        _set(now.withError('No answer - call timed out', _now()));
+        _set(now.withError(kCallNoAnswerMessage, _now()));
       });
     }
 
-    // An incoming ring that outlives its call dismisses itself.
+    // An incoming ring ends at its Answer deadline (no signal to the caller).
+    final ringUntil = s.answerUntil ??
+        (s.startedAt ?? _now()) +
+            incomingRingTimeout.inMilliseconds -
+            answerBuffer.inMilliseconds;
+    final ringKey = '${s.startedAt}|$ringUntil';
     if (!s.isRingingIncoming) {
       _ringTimer?.cancel();
       _ringTimer = null;
       _ringTimerFor = null;
-    } else if (_ringTimerFor != s.startedAt) {
+    } else if (_ringTimerFor != ringKey) {
       _ringTimer?.cancel();
-      _ringTimerFor = s.startedAt;
+      _ringTimerFor = ringKey;
       final startedAt = s.startedAt;
-      _ringTimer = Timer(incomingRingTimeout, () {
+      _ringTimer = Timer(Duration(milliseconds: ringUntil - _now()), () {
         _ringTimer = null;
         final now = _state;
         if (_disposed || !now.isRingingIncoming || now.startedAt != startedAt) {
           return;
         }
+        _markHandled(now);
         _endCall();
       });
     }
@@ -1054,6 +1142,14 @@ class CallsCoordinator extends ChangeNotifier {
       deps: deps,
       scheduler: _scheduler,
       events: P2PCallEvents(
+        // The first answer stops the ringback and shows "connecting".
+        onAnswerReceived: () {
+          if (role == P2PRole.caller &&
+              _isCurrentCall(callId) &&
+              _state.phase == CallPhase.requesting) {
+            _set(_state.copyWith(phase: CallPhase.connecting));
+          }
+        },
         onNegotiated: () {
           if (role == P2PRole.caller &&
               _isCurrentCall(callId) &&

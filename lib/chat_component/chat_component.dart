@@ -39,3 +39,26 @@ export '../src/core/my_files_model.dart';
 export '../src/ui/files/chat_files_panel.dart'
     show ChatFilesList, ChatFilesPanel, RoomFilesSection, previewApiFile;
 export '../src/calls/chat_callkit.dart' show ChatCallKit;
+export '../src/core/trust_safety.dart'
+    show
+        AccountBlockedInfo,
+        AccountSuspension,
+        RevealOutcome,
+        TrustSafetyRuntime;
+export '../src/core/chat_link.dart'
+    show ChatLinkTarget, RoomAccess, parseChatLink;
+export '../src/core/translation.dart'
+    show OnDemandTicket, OnDemandResult, OnDemandStatus;
+export '../src/networking/trust_safety_service.dart' show AgeStatus;
+export '../src/networking/media_upload_service.dart' show UploadBlockedException;
+export '../src/calls/booking/scheduled_call_rules.dart'
+    show
+        ScheduledCallMeta,
+        ScheduledCallPhase,
+        isScheduledCallReminderPush,
+        kScheduledCallReminderPushType,
+        parseScheduledCallLink,
+        scheduledCallSlugFromPush;
+export '../src/calls/booking/scheduled_calls_api.dart';
+export '../src/ui/calls/booking/scheduled_call_views.dart'
+    show ScheduledCallCard, ScheduledCallPrejoinView, showScheduleCallSheet;

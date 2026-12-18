@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../networking/room_actions_service.dart' show PeerSuspendedException;
+
 import '../../core/chat_component_controller.dart';
 import '../../core/room_people.dart';
 import '../../i18n/chat_i18n.dart';
@@ -10,6 +12,7 @@ import '../../models/chat_room.dart';
 import '../../models/media_attachment.dart';
 import '../../networking/api_client.dart';
 import '../../theme/chat_theme.dart';
+import 'avatar_crop.dart';
 import 'room_ui.dart';
 
 /// Starts a chat: a private chat with one person, or a new group or public
@@ -90,6 +93,8 @@ class _NewChatViewState extends State<NewChatView> {
       );
       if (!mounted) return;
       Navigator.of(context).pop(room);
+    } on PeerSuspendedException catch (e) {
+      _fail('peer.suspended.notice', e);
     } catch (e) {
       _fail('toast.failedToCreatePrivateChat', e);
     }
@@ -115,7 +120,9 @@ class _NewChatViewState extends State<NewChatView> {
   }
 
   Future<void> _pickAvatar() async {
-    final file = await pickRoomImage();
+    final picked = await pickRoomImage();
+    if (picked == null || !mounted) return;
+    final file = await cropAvatar(context, picked);
     if (file == null || !mounted) return;
     setState(() => _avatar = file);
   }

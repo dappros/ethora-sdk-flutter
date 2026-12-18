@@ -18,7 +18,11 @@ class ChatHeaderBar extends StatelessWidget {
     this.onBack,
     this.onTitleTap,
     this.actions = const <Widget>[],
+    this.avatarUrl,
   });
+
+  /// Room picture override (the 1:1 peer's photo when the room has none).
+  final String? avatarUrl;
 
   final ChatComponentConfig config;
   final ChatRoom? room;
@@ -85,7 +89,7 @@ class ChatHeaderBar extends StatelessWidget {
             const SizedBox(width: 8),
           if (room != null) ...[
             ChatAvatar(
-              user: ChatUser(photoUrl: room!.picture),
+              user: ChatUser(photoUrl: avatarUrl ?? room!.picture),
               nameOverride: title,
               radius: 18,
             ),

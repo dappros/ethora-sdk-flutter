@@ -25,10 +25,41 @@ class ParsedEdit extends ParsedStanza {
     required this.roomJid,
     required this.targetId,
     required this.text,
+    this.translations,
+    this.translationPending = false,
   });
   final String roomJid;
   final String targetId;
   final String text;
+
+  /// Translations of the NEW text (sync mode); null drops the old ones.
+  final Map<String, String>? translations;
+
+  /// Async mode: translations of the new text will follow.
+  final bool translationPending;
+}
+
+/// A live moderation notice: a bodiless message whose `<moderation>` names
+/// its targets by `stanza-id`, `origin-id` or `user`.
+class ParsedModerationNotice extends ParsedStanza {
+  const ParsedModerationNotice({
+    required this.roomJid,
+    required this.action,
+    this.category,
+    this.by,
+    this.stanzaId,
+    this.originId,
+    this.user,
+    this.maskName = false,
+  });
+  final String roomJid;
+  final String action;
+  final String? category;
+  final String? by;
+  final String? stanzaId;
+  final String? originId;
+  final String? user;
+  final bool maskName;
 }
 
 class ParsedDelete extends ParsedStanza {
@@ -95,6 +126,9 @@ class ParsedDisplayed extends ParsedStanza {
 }
 
 const _nsMam = 'urn:xmpp:mam:2';
+const String kTranslateNs = 'ethora:translate';
+const String kModerationNs = 'urn:ethora:moderation';
+const String kStanzasNs = 'urn:ietf:params:xml:ns:xmpp-stanzas';
 const _nsChatStates = 'http://jabber.org/protocol/chatstates';
 const _nsReceipts = 'urn:xmpp:receipts';
 const _nsChatMarkers = 'urn:xmpp:chat-markers:0';
@@ -211,10 +245,16 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
   if (replace != null && (xmppId ?? '').contains('edit-message')) {
     final target = replace.getAttribute('id') ?? '';
     if (target.isEmpty) return null;
+    final editTranslations = parseTranslationsValue(
+      childOf(full, 'translations')?.getAttribute('value'),
+    );
     return ParsedEdit(
       roomJid: roomJid,
       targetId: target,
       text: replace.getAttribute('text') ?? '',
+      translations: editTranslations,
+      translationPending: editTranslations == null &&
+          childOf(full, 'translation-pending', xmlns: kTranslateNs) != null,
     );
   }
 
@@ -268,7 +308,30 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
 
   final deleted = childOf(full, 'deleted') != null;
   final body = childOf(full, 'body')?.innerText;
-  if ((body == null || body.trim().isEmpty) && !deleted) return null;
+  final moderationEl = childOf(full, 'moderation', xmlns: kModerationNs);
+  final bodyEmpty = body == null || body.trim().isEmpty;
+  if (moderationEl != null && bodyEmpty) {
+    String? a(String n) {
+      final v = moderationEl.getAttribute(n);
+      return v == null || v.isEmpty ? null : v;
+    }
+    if (a('stanza-id') != null || a('origin-id') != null || a('user') != null) {
+      // A notice; an archived copy of one only held a place in the log.
+      if (result != null) return null;
+      return ParsedModerationNotice(
+        roomJid: roomJid,
+        action: (a('action') ?? '').toLowerCase(),
+        category: a('category'),
+        by: a('by'),
+        stanzaId: a('stanza-id'),
+        originId: a('origin-id'),
+        user: a('user'),
+        maskName: a('mask-name') == 'true',
+      );
+    }
+  }
+  // A moderated message keeps its place even without a body.
+  if (bodyEmpty && !deleted && moderationEl == null) return null;
 
   final attrs = <String, String>{
     for (final a in data?.attributes ?? const <XmlAttribute>[])
@@ -297,24 +360,13 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
     photoUrl: photo,
   );
 
-  final translations = <String, String>{};
-  final translationsRaw = childOf(full, 'translations')?.getAttribute('value');
-  if (translationsRaw != null) {
-    try {
-      final decoded = jsonDecode(translationsRaw);
-      final list = decoded is Map ? decoded['translates'] : null;
-      if (list is List) {
-        for (final item in list) {
-          if (item is Map &&
-              item['translatedText'] is String &&
-              item['languageName'] is String) {
-            translations[item['languageName'] as String] =
-                item['translatedText'] as String;
-          }
-        }
-      }
-    } catch (_) {}
-  }
+  final translations = parseTranslationsValue(
+    childOf(full, 'translations')?.getAttribute('value'),
+  );
+  // Archive copies never carry the mark; only the namespaced one counts.
+  final translationPending = translations == null &&
+      result == null &&
+      childOf(full, 'translation-pending', xmlns: kTranslateNs) != null;
 
   final attachments = parseAttachments(attrs['attachments']);
   final isMedia = attrs['isMediafile'] == 'true' || attachments.isNotEmpty;
@@ -341,14 +393,163 @@ ParsedStanza? parseMessageStanza(XmlElement stanza) {
         (attrs['isReply'] != 'true' && (attrs['mainMessage'] ?? '').isEmpty),
     mainMessage:
         (attrs['mainMessage'] ?? '').isEmpty ? null : attrs['mainMessage'],
-    isDeleted: deleted,
+    isDeleted: deleted || _moderationOf(moderationEl)?.action == 'deleted',
     isHistory: delay != null || result != null,
     langSource: childOf(full, 'translate')?.getAttribute('source'),
-    translations: translations,
+    translations: translations ?? const <String, String>{},
+    moderation: _moderationOf(moderationEl),
+    senderMasked: _maskedSender(attrs),
+    translationPending: translationPending,
+    translationPendingSince:
+        translationPending ? DateTime.now().millisecondsSinceEpoch : null,
     attachments: attachments,
     data: attrs,
   );
   return ParsedChatMessage(message, queryId: queryId);
+}
+
+ChatModeration? _moderationOf(XmlElement? el) {
+  if (el == null) return null;
+  final raw = (el.getAttribute('action') ?? '').trim().toLowerCase();
+  final action = switch (raw) {
+    'blur' || 'blurred' => 'blur',
+    'hide' || 'hidden' => 'hidden',
+    'delete' || 'deleted' => 'deleted',
+    _ => null,
+  };
+  if (action == null) return null;
+  return ChatModeration(
+    action: action,
+    category: el.getAttribute('category'),
+    by: el.getAttribute('by'),
+  );
+}
+
+bool _maskedSender(Map<String, String> attrs) {
+  String n(String? v) => (v ?? '').trim().toLowerCase();
+  return (n(attrs['senderFirstName']) == 'suspended' &&
+          n(attrs['senderLastName']) == 'account') ||
+      n(attrs['fullName']) == 'suspended account';
+}
+
+/// Web `parseTranslationsValue`: `{"translates":[{translatedText, language,
+/// languageName}]}` keyed by `language`. Null when there is no value, an
+/// empty map when it does not parse (never throws).
+Map<String, String>? parseTranslationsValue(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  final out = <String, String>{};
+  try {
+    final decoded = jsonDecode(raw);
+    final list = decoded is Map ? decoded['translates'] : null;
+    if (list is List) {
+      for (final item in list) {
+        if (item is Map &&
+            item['translatedText'] is String &&
+            item['language'] is String &&
+            item['languageName'] is String) {
+          out[item['language'] as String] = item['translatedText'] as String;
+        }
+      }
+    }
+  } catch (_) {}
+  return out;
+}
+
+/// A headline with `<translation-update xmlns="ethora:translate">`
+/// carrying `id`, `xmppId`, `status` and `value` (web translationUpdate.ts).
+class ParsedTranslationUpdate {
+  const ParsedTranslationUpdate({
+    required this.roomJid,
+    required this.ids,
+    this.translations,
+  });
+
+  /// Bare room JID, or empty when `from` carried a resource (ignore it).
+  final String roomJid;
+  final List<String> ids;
+
+  /// Null for `status="failed"`: none is coming.
+  final Map<String, String>? translations;
+}
+
+ParsedTranslationUpdate? parseTranslationUpdate(XmlElement stanza) {
+  if (stanza.getAttribute('type') != 'headline') return null;
+  final update = childOf(stanza, 'translation-update', xmlns: kTranslateNs);
+  if (update == null) return null;
+  final from = stanza.getAttribute('from') ?? '';
+  final ids = <String>[
+    for (final key in const <String>['id', 'xmppId'])
+      if ((update.getAttribute(key) ?? '').isNotEmpty) update.getAttribute(key)!,
+  ];
+  return ParsedTranslationUpdate(
+    roomJid: from.contains('/') ? '' : from,
+    ids: ids,
+    translations: update.getAttribute('status') == 'done'
+        ? parseTranslationsValue(update.getAttribute('value'))
+        : null,
+  );
+}
+
+/// A `<message type="error">` tied to the message id we sent (server dedup
+/// `<conflict/>`, a rejection, or an Ethora `<suspended/>` bounce).
+class ParsedMessageError {
+  const ParsedMessageError({
+    required this.id,
+    required this.roomJid,
+    required this.condition,
+    this.text,
+    this.peerSuspended = false,
+  });
+
+  final String id;
+
+  /// Bare `from`.
+  final String roomJid;
+
+  /// First child of `<error>` in the stanzas namespace other than `text`,
+  /// `unknown` when there is none.
+  final String condition;
+  final String? text;
+
+  /// `<suspended xmlns="urn:ethora:moderation"/>` inside the error.
+  final bool peerSuspended;
+
+  bool get isDuplicate => condition == 'conflict';
+}
+
+ParsedMessageError? parseMessageError(XmlElement stanza) {
+  if (stanza.getAttribute('type') != 'error') return null;
+  final id = stanza.getAttribute('id') ?? '';
+  final roomJid = (stanza.getAttribute('from') ?? '').split('/').first;
+  if (id.isEmpty || roomJid.isEmpty) return null;
+  final error = childOf(stanza, 'error');
+  var condition = 'unknown';
+  String? text;
+  var suspended = false;
+  for (final child in error?.childElements ?? const <XmlElement>[]) {
+    final local = child.name.local;
+    final ns = child.namespaceUri ?? child.getAttribute('xmlns');
+    if (local == 'suspended' && ns == 'urn:ethora:moderation') {
+      suspended = true;
+    } else if (local == 'text') {
+      text = child.innerText.trim();
+    } else if (ns == kStanzasNs && condition == 'unknown') {
+      condition = local;
+    }
+  }
+  return ParsedMessageError(
+    id: id,
+    roomJid: roomJid,
+    condition: condition,
+    text: text,
+    peerSuspended: suspended,
+  );
+}
+
+/// Web `rejectPendingSend` reason text.
+String messageRejectionReason(ParsedMessageError error) {
+  final text = (error.text ?? '').isEmpty ? '' : ' (${error.text})';
+  return 'Server rejected the message: ${error.condition}$text';
 }
 
 /// Parses the web `attachments` JSON attribute (max 10 entries).
@@ -430,6 +631,8 @@ class ParsedPresence {
     required this.statusCodes,
     required this.affiliation,
     this.jid,
+    this.destroyed = false,
+    this.errorCondition,
   });
 
   final String roomJid;
@@ -439,12 +642,28 @@ class ParsedPresence {
   final String affiliation;
   final String? jid;
 
-  /// Removed by the room owner: status 110 (self) and 321 (kicked), web
-  /// onRoomKicked.
-  bool get isKicked =>
-      unavailable &&
-      statusCodes.contains('110') &&
-      statusCodes.contains('321');
+  /// `<destroy/>` inside the muc#user `x`: the room is gone.
+  final bool destroyed;
+
+  /// For `type="error"`: the error condition (`forbidden`, ...).
+  final String? errorCondition;
+
+  /// True when this presence is about me: status 110 or my own nick.
+  bool isOwn(String myLocal) =>
+      statusCodes.contains('110') ||
+      (myLocal.isNotEmpty && nick.toLowerCase() == myLocal.toLowerCase());
+
+  /// Web onRoomKicked: the room was destroyed, or I was removed (321
+  /// affiliation change, `none`+321, or `outcast`).
+  bool isForcedExit({String myLocal = ''}) {
+    if (!unavailable) return false;
+    if (destroyed) return true;
+    final changed = statusCodes.contains('321');
+    final removed = (affiliation == 'none' && changed) || affiliation == 'outcast';
+    return isOwn(myLocal) && (changed || removed);
+  }
+
+  bool get isKicked => isForcedExit();
 }
 
 /// Parses an `<ethora-event>` carried by the stanza itself or by a MUC-SUB
@@ -494,6 +713,17 @@ ParsedPresence? parsePresenceStanza(XmlElement stanza) {
         s.getAttribute('code')!,
   };
   final item = childOf(x, 'item');
+  String? errorCondition;
+  if (stanza.getAttribute('type') == 'error') {
+    final error = childOf(stanza, 'error');
+    errorCondition = error == null || error.childElements.isEmpty
+        ? 'unknown'
+        : error.childElements
+            .firstWhere((e) => e.name.local != 'text',
+                orElse: () => error.childElements.first)
+            .name
+            .local;
+  }
   return ParsedPresence(
     roomJid: from.substring(0, slash),
     nick: from.substring(slash + 1),
@@ -501,6 +731,8 @@ ParsedPresence? parsePresenceStanza(XmlElement stanza) {
     statusCodes: codes,
     affiliation: item?.getAttribute('affiliation') ?? '',
     jid: item?.getAttribute('jid'),
+    destroyed: childOf(x, 'destroy') != null,
+    errorCondition: errorCondition,
   );
 }
 

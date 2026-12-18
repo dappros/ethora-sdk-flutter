@@ -1,4 +1,5 @@
 import '../models/chat_message.dart';
+import 'trust_safety.dart' show AccountBlockedInfo;
 import '../models/chat_room.dart';
 import '../models/chat_user.dart';
 
@@ -69,6 +70,7 @@ class ChatComponentState {
     this.activeThread,
     this.jumpWindowByRoom = const <String, List<ChatMessage>>{},
     this.jumpTarget,
+    this.accountBlocked,
   });
 
   final bool isInitialized;
@@ -99,6 +101,10 @@ class ChatComponentState {
   /// The message to scroll to and highlight, if any.
   final ChatJumpTarget? jumpTarget;
 
+  /// The API reported the signed-in account suspended or archived: the UI
+  /// shows a notice instead of the chat.
+  final AccountBlockedInfo? accountBlocked;
+
   ChatComponentState copyWith({
     bool? isInitialized,
     bool? isLoading,
@@ -122,6 +128,8 @@ class ChatComponentState {
     Map<String, List<ChatMessage>>? jumpWindowByRoom,
     ChatJumpTarget? jumpTarget,
     bool clearJumpTarget = false,
+    AccountBlockedInfo? accountBlocked,
+    bool clearAccountBlocked = false,
   }) {
     return ChatComponentState(
       isInitialized: isInitialized ?? this.isInitialized,
@@ -144,6 +152,9 @@ class ChatComponentState {
           clearActiveThread ? null : (activeThread ?? this.activeThread),
       jumpWindowByRoom: jumpWindowByRoom ?? this.jumpWindowByRoom,
       jumpTarget: clearJumpTarget ? null : (jumpTarget ?? this.jumpTarget),
+      accountBlocked: clearAccountBlocked
+          ? null
+          : (accountBlocked ?? this.accountBlocked),
     );
   }
 }

@@ -7,6 +7,7 @@ import '../../models/chat_message.dart';
 import '../../models/chat_room.dart';
 import '../../theme/chat_theme.dart';
 import 'composer.dart';
+import 'conversation_pane.dart' show SuspendedPeerNotice;
 import 'message_bubble.dart';
 
 /// Thread panel (web ThreadWrapper): the root message, its replies, a reply
@@ -97,7 +98,10 @@ class _ThreadPanelState extends State<ThreadPanel> {
                     ],
                   ),
           ),
-          ChatComposer(
+          widget.room != null &&
+                  widget.controller.isPeerSuspendedRoom(widget.room!)
+              ? SuspendedPeerNotice(text: ui.strings.t('peer.suspended.notice'))
+              : ChatComposer(
             textController: _text,
             hint: ui.strings.t('thread.placeholder'),
             onTyping: (typing) =>

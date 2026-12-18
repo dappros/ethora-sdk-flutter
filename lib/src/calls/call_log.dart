@@ -20,6 +20,8 @@ class CallLogInfo {
     required this.outgoing,
     required this.durationMs,
     required this.kind,
+    this.outcome,
+    this.missedAttrPresent = false,
   });
 
   final String callId;
@@ -30,7 +32,15 @@ class CallLogInfo {
   final int durationMs;
   final CallKind kind;
 
-  bool get missed => durationMs <= 0;
+  /// Server outcome: `missed` or `declined`, null when the log has none.
+  final String? outcome;
+
+  /// The log carried a `missed` attribute (even `false`).
+  final bool missedAttrPresent;
+
+  bool get missed =>
+      outcome == 'missed' ||
+      (outcome == null && !missedAttrPresent && durationMs <= 0);
 
   /// The log meta of [message], or null when it is not a call log entry.
   /// [selfXmppUsername] is the signed-in user's xmpp username.
@@ -47,12 +57,15 @@ class CallLogInfo {
       outgoing: caller.isNotEmpty && caller == self,
       durationMs: int.tryParse(data['durationMs'] ?? '') ?? 0,
       kind: callKindFromName(data['kind']) ?? CallKind.video,
+      outcome: callLogOutcome(data),
+      missedAttrPresent: data.containsKey('missed'),
     );
   }
 
   /// "Outgoing call · 12 sec", "Missed call", "No answer".
   String label(ChatStrings strings) {
-    if (durationMs <= 0) {
+    if (outcome == 'declined') return strings.t('call.declined');
+    if (missed || durationMs <= 0) {
       return strings.t(outgoing ? 'call.noAnswer' : 'call.missed');
     }
     final totalSeconds = (durationMs / 1000).round();
@@ -69,6 +82,18 @@ class CallLogInfo {
     final direction = strings.t(outgoing ? 'call.outgoing' : 'call.incoming');
     return '$direction · $duration';
   }
+}
+
+bool _on(String? v) {
+  final s = (v ?? '').trim().toLowerCase();
+  return s == 'true' || s == '1';
+}
+
+/// `declined` true/1 -> declined; `missed` true/1 -> missed; else null.
+String? callLogOutcome(Map<String, String> data) {
+  if (_on(data['declined'])) return 'declined';
+  if (_on(data['missed'])) return 'missed';
+  return null;
 }
 
 /// True for a server call log message.
@@ -132,12 +157,16 @@ int callLogIndexFor(List<ChatMessage> messages, ChatMessage incoming) {
   );
 }
 
-/// Which of two entries for the same call survives: the one with the larger
-/// duration; on a tie the server copy (it carries the authoritative caller
-/// and timestamp).
+/// Which of two entries for the same call survives: the one with an explicit
+/// outcome (missed / declined); if neither or both have one, the larger
+/// duration; on a tie the server copy (authoritative caller and timestamp).
 ChatMessage mergeCallLog(ChatMessage existing, ChatMessage incoming) {
   int duration(ChatMessage m) => int.tryParse(m.data['durationMs'] ?? '') ?? 0;
   bool local(ChatMessage m) => m.id.startsWith('calllog-');
+  final eo = callLogOutcome(existing.data) != null;
+  final io = callLogOutcome(incoming.data) != null;
+  if (io && !eo) return incoming;
+  if (eo && !io) return existing;
   final a = duration(existing);
   final b = duration(incoming);
   if (b > a) return incoming;

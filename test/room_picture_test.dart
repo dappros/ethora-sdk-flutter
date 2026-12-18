@@ -42,7 +42,7 @@ Future<RoomsHarness> _started({ApiHandler? handler}) async {
 }
 
 void main() {
-  test('setRoomPicture: upload, PATCH the chat, XMPP room profile, state',
+  test('setRoomPicture: upload, PATCH the chat, state, no XMPP image IQ',
       () async {
     final h = await _started(handler: _api());
     final url = await h.controller.setRoomPicture(_a, _png);
@@ -52,7 +52,7 @@ void main() {
     expect('${upload.body}', contains('app_a')); // scoped to the chat
     final patch = h.where('PATCH', '/v1/chats/my/app_a').single;
     expect(patch.json, {'picture': 'https://files.test/logo.png'});
-    expect(h.xmpp.images, [(_a, 'https://files.test/logo.png')]);
+    expect(h.xmpp.images, isEmpty);
     expect(
       h.controller.state.value.rooms.single.picture,
       'https://files.test/logo.png',
@@ -60,12 +60,11 @@ void main() {
     h.dispose();
   });
 
-  test('a failed PATCH is not fatal: the picture still shows this session',
-      () async {
+  test('a failed PATCH throws and leaves the room as it was', () async {
     final h = await _started(handler: _api(patchFails: true));
-    await h.controller.setRoomPicture(_a, _png);
-    expect(h.xmpp.images, hasLength(1));
-    expect(h.controller.state.value.rooms.single.picture, isNotEmpty);
+    await expectLater(h.controller.setRoomPicture(_a, _png), throwsA(anything));
+    expect(h.xmpp.images, isEmpty);
+    expect(h.controller.state.value.rooms.single.picture, isNull);
     h.dispose();
   });
 
@@ -78,12 +77,12 @@ void main() {
     h.dispose();
   });
 
-  test('removeRoomPicture clears it on the server, XMPP and locally', () async {
+  test('removeRoomPicture clears it on the server and locally', () async {
     final h = await _started(handler: _api());
     await h.controller.setRoomPicture(_a, _png);
     await h.controller.removeRoomPicture(_a);
     expect(h.where('PATCH', '/v1/chats/my/app_a').last.json, {'picture': ''});
-    expect(h.xmpp.images.last, (_a, ''));
+    expect(h.xmpp.images, isEmpty);
     expect(h.controller.state.value.rooms.single.picture, '');
     h.dispose();
   });

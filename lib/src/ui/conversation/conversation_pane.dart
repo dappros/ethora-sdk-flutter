@@ -9,6 +9,7 @@ import '../../models/chat_component_config.dart';
 import '../../models/chat_message.dart';
 import '../../models/chat_room.dart';
 import '../../models/media_attachment.dart';
+import '../../networking/media_upload_service.dart';
 import '../../theme/chat_theme.dart';
 import 'chat_header.dart';
 import 'composer.dart';
@@ -153,6 +154,17 @@ class _ConversationPaneState extends State<ConversationPane> {
 
     try {
       await widget.controller.sendMediaFiles(room.jid, files: accepted);
+    } on UploadBlockedException {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          backgroundColor: Theme.of(context).colorScheme.error,
+          content: Text(
+            '${strings.t('ts.upload.blockedTitle')}\n${strings.t('ts.upload.blocked')}',
+          ),
+        ),
+      );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -222,6 +234,8 @@ class _ConversationPaneState extends State<ConversationPane> {
             onBack: widget.onBack,
             onTitleTap: widget.onTitleTap,
             actions: widget.headerActions,
+            avatarUrl:
+                room == null ? null : widget.controller.peerAvatarOf(room),
           ),
         if ((state.errorMessage ?? '').isNotEmpty)
           Container(
@@ -280,7 +294,14 @@ class _ConversationPaneState extends State<ConversationPane> {
         ),
         if (widget.beforeComposer != null) widget.beforeComposer!,
         if (room != null)
-          ChatComposer(
+          ListenableBuilder(
+            listenable: widget.controller.trustSafety,
+            builder: (context, child) =>
+                widget.controller.isPeerSuspendedRoom(room)
+                    ? SuspendedPeerNotice(
+                        text: ui.strings.t('peer.suspended.notice'))
+                    : child!,
+            child: ChatComposer(
             textController: _text,
             onAttach: widget.config.disableMedia == true ? null : _pickAndSend,
             onTyping: (typing) => widget.controller.setTyping(room.jid, typing),
@@ -294,6 +315,7 @@ class _ConversationPaneState extends State<ConversationPane> {
                 widget.controller.sendText(room.jid, text);
               }
             },
+          ),
           ),
       ],
     );
@@ -352,6 +374,31 @@ class _EmptyRoom extends StatelessWidget {
               style: TextStyle(color: ui.theme.textSecondary),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Replaces the composer in a 1:1 chat whose peer is suspended.
+class SuspendedPeerNotice extends StatelessWidget {
+  const SuspendedPeerNotice({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = ChatUiScope.of(context).theme;
+    return SafeArea(
+      top: false,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(14),
+        color: theme.bgSubtle,
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          style: TextStyle(color: theme.textSecondary),
         ),
       ),
     );

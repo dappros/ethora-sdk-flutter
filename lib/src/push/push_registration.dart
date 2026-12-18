@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../models/chat_component_config.dart';
 import 'push_api.dart';
+import 'push_install_store.dart';
 import 'push_storage.dart';
 
 /// Everything registration needs to know about the signed-in user and the
@@ -15,6 +16,8 @@ class PushSession {
     required this.projectName,
     required this.gatewayUrl,
     required this.configEnabled,
+    this.language,
+    this.server = '',
   });
 
   final String authToken;
@@ -26,6 +29,12 @@ class PushSession {
 
   /// `pushNotifications.enabled` (false switches push off for the host).
   final bool configEnabled;
+
+  /// Push language (BCP-47); a change re-registers the same token.
+  final String? language;
+
+  /// API base, to tell one server's registrations from another's.
+  final String server;
 
   bool get isGateway => gatewayUrl.isNotEmpty;
 
@@ -54,12 +63,16 @@ class _ServerRegistration {
     required this.appId,
     required this.xmppUsername,
     required this.gateway,
+    this.language,
+    this.at,
   });
 
   final RegisteredPushToken token;
   final String appId;
   final String xmppUsername;
   final bool gateway;
+  final String? language;
+  final DateTime? at;
 }
 
 /// Registration state machine with two slots, `chat` and `voip` (RN
@@ -74,7 +87,9 @@ class PushRegistrationManager {
     void Function(String message)? log,
     this.tokenHook,
     DateTime Function()? now,
-  })  : _api = api,
+    PushInstallStore? installStore,
+  })  : _install = installStore ?? SecurePushInstallStore(),
+        _api = api,
         _readSession = readSession,
         _storage = storage ?? const SharedPreferencesPushStorage(),
         _log = log ?? ((_) {}),
@@ -91,6 +106,13 @@ class PushRegistrationManager {
   static const Duration hookRetryDelay = Duration(seconds: 30);
 
   final PushApi _api;
+  final PushInstallStore _install;
+  Future<String?>? _deviceId;
+  ({String message, int? status, DateTime at})? _lastError;
+
+  /// The install's push device id (for hosts that register tokens
+  /// themselves); null when the device cannot keep one.
+  Future<String?> deviceId() => _deviceId ??= loadPushDeviceId(_install);
   final Future<PushSession> Function() _readSession;
   final PushStorage _storage;
   final void Function(String message) _log;
@@ -138,7 +160,8 @@ class PushRegistrationManager {
       current.token.tokenType == token.tokenType &&
       current.gateway == session.isGateway &&
       current.appId == session.appId &&
-      current.xmppUsername == session.xmppUsername;
+      current.xmppUsername == session.xmppUsername &&
+      (current.gateway || current.language == session.language);
 
   List<PushSlot> _slotsNeedingRegistration(PushSession session) => <PushSlot>[
         for (final slot in PushSlot.values)
@@ -241,7 +264,9 @@ class PushRegistrationManager {
     for (final slot in _slotsNeedingRegistration(session)) {
       final token = _held[slot]!;
       final previous = _registered[slot];
-      if (previous != null && previous.xmppUsername == session.xmppUsername) {
+      if (previous != null &&
+          previous.xmppUsername == session.xmppUsername &&
+          previous.token.token != token.token) {
         // The slot held an older token for this same user: release it.
         _registered.remove(slot);
         try {
@@ -250,7 +275,16 @@ class PushRegistrationManager {
           _log('push: releasing the replaced token failed: $error');
         }
       }
-      await _registerOne(token, session);
+      try {
+        await _registerOne(token, session);
+      } catch (error) {
+        _lastError = (
+          message: '$error',
+          status: error is PushRegistrationError ? error.status : null,
+          at: _now(),
+        );
+        rethrow;
+      }
     }
   }
 
@@ -284,6 +318,9 @@ class PushRegistrationManager {
         appId: session.appId,
         token: token.token,
         tokenType: token.tokenType,
+        language: session.language,
+        deviceId: await deviceId(),
+        server: session.server,
       );
     }
     _registered[token.tokenType.slot] = _ServerRegistration(
@@ -291,11 +328,80 @@ class PushRegistrationManager {
       appId: session.appId,
       xmppUsername: session.xmppUsername,
       gateway: session.isGateway,
+      language: session.language,
+      at: _now(),
     );
+    if (!session.isGateway) await _replaceRemembered(token, session);
     _log(
       'push: ${token.tokenType.wire} token registered'
       '${session.isGateway ? ' (gateway)' : ' for app ${session.appId}'}',
     );
+  }
+
+  /// RN pushRegistration: after a registration, delete this install's older
+  /// token of the same slot and account (never another account's or
+  /// server's), then remember the new one.
+  Future<void> _replaceRemembered(
+    RegisteredPushToken token,
+    PushSession session,
+  ) async {
+    final fresh = RememberedPushRegistration(
+      token: token.token,
+      tokenType: token.tokenType.wire,
+      appId: session.appId,
+      xmppUsername: session.xmppUsername,
+      server: session.server,
+    );
+    final remembered = await readRememberedRegistrations(_install);
+    bool voip(String wire) => wire == PushTokenType.apnsVoip.wire;
+    final stale = staleRegistrations(remembered, fresh, isVoip: voip);
+    final dropped = <RememberedPushRegistration>{};
+    for (final old in stale) {
+      try {
+        await _api
+            .unregister(appId: old.appId, token: old.token)
+            .timeout(const Duration(seconds: 15));
+        dropped.add(old);
+      } on PushRegistrationError catch (e) {
+        if (const <int>{404, 410, 422}.contains(e.status)) dropped.add(old);
+      } catch (_) {
+        // Kept for the next registration to retry.
+      }
+    }
+    await writeRememberedRegistrations(_install, <RememberedPushRegistration>[
+      for (final r in remembered)
+        if (!dropped.contains(r) && r.token != fresh.token) r,
+      fresh,
+    ]);
+  }
+
+  /// RN getPushDiagnostics: what is registered, without the secrets.
+  Future<Map<String, Object?>> diagnostics() async {
+    final session = await _readSession();
+    final device = await deviceId();
+    return <String, Object?>{
+      'signedIn': session.authToken.isNotEmpty,
+      'disabled': _isDisabled(session),
+      'deviceTail': device == null ? null : tailOf(device, 6),
+      'tokens': <Map<String, Object?>>[
+        for (final slot in PushSlot.values)
+          if (_held[slot] != null)
+            <String, Object?>{
+              'tokenType': _held[slot]!.tokenType.wire,
+              'tokenTail': tailOf(_held[slot]!.token, 12),
+              'registered': _registered[slot] != null,
+              'registeredAt': _registered[slot]?.at?.toIso8601String(),
+              'encrypted': false,
+            },
+      ],
+      'lastError': _lastError == null
+          ? null
+          : <String, Object?>{
+              'message': _lastError!.message,
+              'status': _lastError!.status,
+              'at': _lastError!.at.toIso8601String(),
+            },
+    };
   }
 
   Future<void> _releaseOnServer(_ServerRegistration entry) async {

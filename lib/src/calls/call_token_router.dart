@@ -6,11 +6,14 @@
 
 import 'package:xml/xml.dart';
 
+import '../networking/stanza_parser.dart' show childOf;
+
 import 'call_display.dart';
 import 'call_mode.dart';
 import 'call_sender_trust.dart';
 import 'call_stanza.dart';
 import 'call_state.dart';
+import 'call_timing.dart';
 
 /// The room a call-token names, as far as the local chat list knows it.
 class CallRoomInfo {
@@ -42,6 +45,9 @@ enum IncomingTokenAction {
 
   /// A p2p call while another call is in progress: decline it.
   declineBusy,
+
+  /// The token of the call already ringing: only lower its Answer deadline.
+  duplicateRing,
 }
 
 class IncomingTokenPlan {
@@ -61,6 +67,8 @@ class IncomingTokenPlan {
     this.livekitUrl,
     this.callerName,
     this.callerXmppUsername,
+    this.answerUntil,
+    this.ringExpiresAt,
   });
 
   const IncomingTokenPlan.ignore() : this._(IncomingTokenAction.ignore);
@@ -84,6 +92,12 @@ class IncomingTokenPlan {
   final String? livekitUrl;
   final String? callerName;
   final String? callerXmppUsername;
+
+  /// Callee: Answer is offered until then (epoch ms).
+  final int? answerUntil;
+
+  /// Trusted `expiresAt` of the token (caller side: end of the ring window).
+  final int? ringExpiresAt;
 }
 
 const Set<String> _badTitles = <String>{
@@ -114,6 +128,8 @@ IncomingTokenPlan planIncomingCallToken({
   required CallKindHints kindHints,
   bool p2pSupported = true,
   int? nowMs,
+  int ringWindowMs = kCallRingTimeoutMs,
+  int answerBufferMs = kCallAnswerBufferMs,
 }) {
   if (!videoCallsEnabled) return const IncomingTokenPlan.ignore();
   if (!isFreshCallToken(message, nowMs: nowMs)) {
@@ -136,6 +152,19 @@ IncomingTokenPlan planIncomingCallToken({
   }
   final isP2P = attrs.mode == CallMode.p2p;
   final group = attrs.group;
+  final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+  final issuedAt = extractNumericTimestamp(
+          childOf(message, 'stanza-id')?.getAttribute('id')) ??
+      now;
+  final jwtExp = isP2P ? null : decodeJwtPayload(attrs.token)?['exp'];
+  final answerUntil = computeAnswerUntil(
+    tokenIssuedAt: issuedAt,
+    ringExpiresAt: attrs.expiresAt,
+    jwtExpMs: jwtExp is num ? jwtExp.toInt() * 1000 : null,
+    ringWindowMs: ringWindowMs,
+    bufferMs: answerBufferMs,
+  );
+  final tooLate = answerUntil <= now;
   final stanzaRoom = attrs.room;
   final stanzaCallId = attrs.callId;
 
@@ -225,6 +254,9 @@ IncomingTokenPlan planIncomingCallToken({
   final callId = extractCallId(data, jwtPayload);
   if (isP2P && (callId ?? '').isEmpty) return const IncomingTokenPlan.ignore();
 
+  // A ring that can no longer be answered is dropped before busy / glare.
+  if (isP2P && tooLate) return const IncomingTokenPlan.ignore();
+
   var glareYield = false;
   if (isP2P || current.mode == CallMode.p2p) {
     // Peer to peer (or an active p2p call): one call at a time, decided by
@@ -267,7 +299,13 @@ IncomingTokenPlan planIncomingCallToken({
       !current.isIdle &&
       (callId ?? '').isNotEmpty &&
       current.callId == callId) {
-    return const IncomingTokenPlan.ignore();
+    return current.isRingingIncoming
+        ? IncomingTokenPlan._(
+            IncomingTokenAction.duplicateRing,
+            callId: callId,
+            answerUntil: answerUntil,
+          )
+        : const IncomingTokenPlan.ignore();
   }
 
   final isOutgoingRoomMatch = !isP2P &&
@@ -282,7 +320,16 @@ IncomingTokenPlan planIncomingCallToken({
       token: attrs.token,
       callId: callId,
       livekitUrl: attrs.livekitUrl,
+      ringExpiresAt: attrs.expiresAt,
     );
+  }
+
+  if (tooLate) return const IncomingTokenPlan.ignore();
+  // Never replace a call being set up or in progress (web
+  // shouldIgnoreIncomingToken); a p2p glare yield is the one exception.
+  if (!glareYield &&
+      shouldIgnoreIncomingToken(current, callId: callId, roomJid: roomJid)) {
+    return const IncomingTokenPlan.ignore();
   }
 
   return IncomingTokenPlan._(
@@ -301,6 +348,7 @@ IncomingTokenPlan planIncomingCallToken({
     livekitUrl: attrs.livekitUrl,
     callerName: attrs.callerName.isEmpty ? null : attrs.callerName,
     callerXmppUsername: attrs.caller,
+    answerUntil: answerUntil,
   );
 }
 

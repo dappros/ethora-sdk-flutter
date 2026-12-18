@@ -1,3 +1,4 @@
+import '../core/trust_safety.dart' show AccountBlockedInfo;
 import '../push/push_token_type.dart';
 import 'chat_room.dart';
 import 'chat_user.dart';
@@ -20,10 +21,109 @@ class ChatMessageSentEvent {
   final DateTime sentAt;
 }
 
+/// A send that will not go through on its own (web `onMessageFailed`):
+/// timed out, rejected by the server, or an upload refused as sensitive
+/// (`error == 'upload_blocked_sensitive'`).
+class ChatMessageFailedEvent {
+  const ChatMessageFailedEvent({
+    required this.roomJid,
+    required this.messageId,
+    required this.error,
+  });
+
+  final String roomJid;
+  final String messageId;
+  final String error;
+}
+
+/// One inbound `<message/>` stanza, before any SDK routing (web
+/// XmppMessageEvent). An end-to-end encrypted payload may still be
+/// encrypted.
+class XmppMessageEvent {
+  const XmppMessageEvent({
+    required this.stanza,
+    this.from,
+    this.to,
+    this.id,
+    this.type,
+  });
+
+  /// The raw XML.
+  final String stanza;
+  final String? from;
+  final String? to;
+  final String? id;
+  final String? type;
+}
+
 class ChatEventHandlers {
-  const ChatEventHandlers({this.onMessageSent});
+  const ChatEventHandlers({
+    this.onMessageSent,
+    this.onMessageFailed,
+    this.onXmppEvent,
+    this.onChatComponentConfigUpdated,
+  });
 
   final OnMessageSent? onMessageSent;
+  final void Function(ChatMessageFailedEvent event)? onMessageFailed;
+
+  /// Called once for every inbound `<message/>` stanza (archive, calls and
+  /// protocol messages included). Throws are caught and logged.
+  final void Function(XmppMessageEvent event)? onXmppEvent;
+
+  /// The server announced new appearance settings for [appId].
+  final void Function({required String appId, required String version})?
+      onChatComponentConfigUpdated;
+}
+
+/// Web `remoteAppearance`: read the app's look from the public
+/// `GET /v2/chat-component/config` and apply it over the host config.
+class RemoteAppearanceConfig {
+  const RemoteAppearanceConfig({
+    required this.appId,
+    this.baseUrl,
+    this.initialWaitMs = 2500,
+  });
+
+  final String appId;
+
+  /// API base; defaults to `config.baseUrl`.
+  final String? baseUrl;
+
+  /// The first paint waits this long at most for the server look.
+  final int initialWaitMs;
+}
+
+/// Web `scheduledCalls`.
+class ScheduledCallsConfig {
+  const ScheduledCallsConfig({
+    this.enabled,
+    this.onOpenError,
+    this.hosts,
+    this.schemes,
+  });
+
+  /// False hides "Schedule call" and Join (cards stay readable).
+  final bool? enabled;
+
+  /// `reason`: `not-found`, `not-a-member`, `cancelled` or `network`.
+  final void Function({required String slug, required String reason})?
+      onOpenError;
+
+  /// Extra https hosts for `https://<host>/call/<slug>`
+  /// (`app.chat.ethora.com` is always accepted).
+  final List<String>? hosts;
+
+  /// Custom URL schemes (no `://`); null accepts any custom scheme.
+  final List<String>? schemes;
+}
+
+/// Web `uploads`: `auto` tries `/v2/files/secure` and falls back to
+/// `/v1/files/`, `secure` never falls back, `legacy` never calls secure.
+class ChatUploadsConfig {
+  const ChatUploadsConfig({this.endpoint = 'auto'});
+
+  final String endpoint;
 }
 
 class NotificationOffset {
@@ -123,6 +223,13 @@ class ChatComponentConfig {
     this.videoCalls,
     this.e2ee,
     this.filesTab,
+    this.features,
+    this.disableUserBlock,
+    this.disableSuspendedPeers,
+    this.onAccountBlocked,
+    this.remoteAppearance,
+    this.uploads,
+    this.scheduledCalls,
   });
 
   final String? appId;
@@ -233,6 +340,172 @@ class ChatComponentConfig {
   /// it again if the backend has no `/v2/files`.
   final FilesTabConfig? filesTab;
 
+  /// Opt-in features (web `features`).
+  final ChatFeaturesConfig? features;
+
+  /// Always hides blocking, even with `features.userBlock`.
+  final bool? disableUserBlock;
+
+  /// Turns off suspended badges, notices and `suspended-status` lookups.
+  final bool? disableSuspendedPeers;
+
+  /// Called once when the API reports the signed-in account as suspended or
+  /// archived. The chat then shows a notice instead of its content.
+  final void Function(AccountBlockedInfo info)? onAccountBlocked;
+
+  /// Server-managed look (start-time only).
+  final RemoteAppearanceConfig? remoteAppearance;
+
+  /// Upload route (start-time only).
+  final ChatUploadsConfig? uploads;
+
+  /// Scheduled calls (booking). On whenever `videoCalls.enabled`.
+  final ScheduledCallsConfig? scheduledCalls;
+
+  /// Web `features.userBlock && !disableUserBlock`.
+  bool get userBlockEnabled =>
+      features?.userBlock == true && disableUserBlock != true;
+
+  /// Copy with the keys that may change on a mounted chat (web liveConfig:
+  /// look and layout). Everything else is start-time only and kept.
+  ChatComponentConfig copyWithVisual({
+    ChatColorScheme? colorScheme,
+    ChatColors? colors,
+    ChatTypography? typography,
+    bool? disableHeader,
+    bool? disableMedia,
+    bool? disableRooms,
+    bool? disableRoomMenu,
+    bool? disableNewChatButton,
+    bool? disableUserCount,
+    bool? disableTypingIndicator,
+    bool? disableProfilesInteractions,
+    bool? chatHeaderBurgerMenu,
+    ChatHeaderSettingsConfig? chatHeaderSettings,
+    ChatTranslatesConfig? translates,
+  }) {
+    return _withVisual(
+      colorScheme: colorScheme ?? this.colorScheme,
+      colors: colors ?? this.colors,
+      typography: typography ?? this.typography,
+      disableHeader: disableHeader ?? this.disableHeader,
+      disableMedia: disableMedia ?? this.disableMedia,
+      disableRooms: disableRooms ?? this.disableRooms,
+      disableRoomMenu: disableRoomMenu ?? this.disableRoomMenu,
+      disableNewChatButton: disableNewChatButton ?? this.disableNewChatButton,
+      disableUserCount: disableUserCount ?? this.disableUserCount,
+      disableTypingIndicator: disableTypingIndicator ?? this.disableTypingIndicator,
+      disableProfilesInteractions: disableProfilesInteractions ?? this.disableProfilesInteractions,
+      chatHeaderBurgerMenu: chatHeaderBurgerMenu ?? this.chatHeaderBurgerMenu,
+      chatHeaderSettings: chatHeaderSettings ?? this.chatHeaderSettings,
+      translates: translates ?? this.translates,
+    );
+  }
+
+  /// This config with [next]'s visual keys (web applyLiveConfig): a new
+  /// host config on a mounted chat never touches the connection.
+  ChatComponentConfig withVisualFrom(ChatComponentConfig next) => _withVisual(
+        colorScheme: next.colorScheme,
+        colors: next.colors,
+        typography: next.typography,
+        disableHeader: next.disableHeader,
+        disableMedia: next.disableMedia,
+        disableRooms: next.disableRooms,
+        disableRoomMenu: next.disableRoomMenu,
+        disableNewChatButton: next.disableNewChatButton,
+        disableUserCount: next.disableUserCount,
+        disableTypingIndicator: next.disableTypingIndicator,
+        disableProfilesInteractions: next.disableProfilesInteractions,
+        chatHeaderBurgerMenu: next.chatHeaderBurgerMenu,
+        chatHeaderSettings: next.chatHeaderSettings,
+        translates: next.translates,
+      );
+
+
+  ChatComponentConfig _withVisual({
+    required ChatColorScheme? colorScheme,
+    required ChatColors? colors,
+    required ChatTypography? typography,
+    required bool? disableHeader,
+    required bool? disableMedia,
+    required bool? disableRooms,
+    required bool? disableRoomMenu,
+    required bool? disableNewChatButton,
+    required bool? disableUserCount,
+    required bool disableTypingIndicator,
+    required bool? disableProfilesInteractions,
+    required bool? chatHeaderBurgerMenu,
+    required ChatHeaderSettingsConfig? chatHeaderSettings,
+    required ChatTranslatesConfig? translates,
+  }) {
+    return ChatComponentConfig(
+      appId: appId,
+      baseUrl: baseUrl,
+      customAppToken: customAppToken,
+      disableHeader: disableHeader,
+      disableMedia: disableMedia,
+      colors: colors,
+      googleLogin: googleLogin,
+      jwtLogin: jwtLogin,
+      userLogin: userLogin,
+      customLogin: customLogin,
+      xmppSettings: xmppSettings,
+      disableRooms: disableRooms,
+      defaultLogin: defaultLogin,
+      disableInteractions: disableInteractions,
+      chatHeaderBurgerMenu: chatHeaderBurgerMenu,
+      forceSetRoom: forceSetRoom,
+      setRoomJidInPath: setRoomJidInPath,
+      disableRoomMenu: disableRoomMenu,
+      disableRoomConfig: disableRoomConfig,
+      disableNewChatButton: disableNewChatButton,
+      defaultRooms: defaultRooms,
+      refreshTokens: refreshTokens,
+      disableProfilesInteractions: disableProfilesInteractions,
+      disableUserCount: disableUserCount,
+      clearStoreBeforeInit: clearStoreBeforeInit,
+      disableSentLogic: disableSentLogic,
+      initBeforeLoad: initBeforeLoad,
+      newArch: newArch,
+      roomJID: roomJID,
+      eventHandlers: eventHandlers,
+      inAppNotifications: inAppNotifications,
+      qrUrl: qrUrl,
+      botMessageAutoScroll: botMessageAutoScroll,
+      disableTypingIndicator: disableTypingIndicator,
+      chatHeaderSettings: chatHeaderSettings,
+      whitelistSystemMessage: whitelistSystemMessage,
+      attachments: attachments,
+      disableReactions: disableReactions,
+      reactions: reactions,
+      disableReplies: disableReplies,
+      disableLastRead: disableLastRead,
+      colorScheme: colorScheme,
+      typography: typography,
+      i18n: i18n,
+      translates: translates,
+      settings: settings,
+      logout: logout,
+      receipts: receipts,
+      pushNotifications: pushNotifications,
+      enableMessageSearch: enableMessageSearch,
+      disableMessageSearch: disableMessageSearch,
+      disableRoomSwipeActions: disableRoomSwipeActions,
+      disablePublicChatsDirectory: disablePublicChatsDirectory,
+      trustedEventSenders: trustedEventSenders,
+      videoCalls: videoCalls,
+      e2ee: e2ee,
+      filesTab: filesTab,
+      features: features,
+      disableUserBlock: disableUserBlock,
+      disableSuspendedPeers: disableSuspendedPeers,
+      onAccountBlocked: onAccountBlocked,
+      remoteAppearance: remoteAppearance,
+      uploads: uploads,
+      scheduledCalls: scheduledCalls,
+    );
+  }
+
   String get normalizedBaseUrl {
     final raw = (baseUrl ?? 'https://api.chat.ethora.com').trim();
     if (raw.endsWith('/v1')) {
@@ -245,14 +518,31 @@ class ChatComponentConfig {
   }
 }
 
+/// Web `features`.
+class ChatFeaturesConfig {
+  const ChatFeaturesConfig({this.userBlock = false});
+
+  /// "Block user" in 1:1 chats, `/v1/chats/blocked` and hiding of blocked
+  /// users' chats and messages.
+  final bool userBlock;
+}
+
 /// Web config.attachments: how many files one message may carry (default 10,
 /// the hard cap of the stanza payload) and the per-file size ceiling in MB
 /// (null skips the client-side check).
 class ChatAttachmentsConfig {
-  const ChatAttachmentsConfig({this.maxFiles, this.maxFileSizeMb});
+  const ChatAttachmentsConfig({
+    this.maxFiles,
+    this.maxFileSizeMb,
+    this.captionMode = 'separate',
+  });
 
   final int? maxFiles;
   final double? maxFileSizeMb;
+
+  /// `separate` (default): the caption follows the media as its own text
+  /// message. `inline`: it rides on the media message (`<data caption>`).
+  final String captionMode;
 }
 
 class ReactionsConfig {
@@ -480,6 +770,8 @@ class ChatTranslatesConfig {
     this.readerLocale,
     this.onTranslate,
     this.showTranslateForMessage,
+    this.showMachineTranslationNotice,
+    this.languages,
   });
 
   final bool enabled;
@@ -496,6 +788,14 @@ class ChatTranslatesConfig {
 
   /// Host predicate that decides whether a message shows the action.
   final bool Function(ChatMessage message)? showTranslateForMessage;
+
+  /// "Machine translation" notice under translated text; shown unless false.
+  final bool? showMachineTranslationNotice;
+
+  /// `result.translateLanguages` of `GET /v1/apps/get-config`, as is (e.g.
+  /// `["en-CA","fr-CA"]`). Drives the language lists; `[]` means the app has
+  /// no translation server. Null keeps the built-in lists.
+  final List<String>? languages;
 }
 
 /// One selectable language: BCP-47 [id] and the language's own [name].
@@ -590,6 +890,8 @@ class PushNotificationsConfig {
     this.apiUrl,
     this.projectName,
     this.getPushTokens,
+    this.syncAppBadge = true,
+    this.onAppBadge,
   });
 
   /// False turns registration and MucSub subscription off.
@@ -609,6 +911,14 @@ class PushNotificationsConfig {
   /// on `controller.refreshPushTokens()`. Return the chat token and, on iOS,
   /// the VoIP one. The hook runs in addition to `registerPushToken`.
   final Future<List<PushTokenRegistration>> Function()? getPushTokens;
+
+  /// RN appBadge: keep the app icon badge at the unread total. False leaves
+  /// the badge to the host.
+  final bool syncAppBadge;
+
+  /// Receives the unread total (0 when all read) whenever it changes, so the
+  /// host sets the OS badge with its own plugin (the SDK has none).
+  final void Function(int count)? onAppBadge;
 }
 
 /// A device token the host hands to the SDK. A null [tokenType] is detected

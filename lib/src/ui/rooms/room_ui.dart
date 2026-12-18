@@ -328,3 +328,30 @@ class RoomLockBadge extends StatelessWidget {
     );
   }
 }
+
+/// "Suspended" pill next to a suspended account (web SuspendedPeer).
+class SuspendedBadge extends StatelessWidget {
+  const SuspendedBadge({super.key, required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.chatTheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: theme.danger.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: FontWeight.w600,
+          color: theme.danger,
+        ),
+      ),
+    );
+  }
+}

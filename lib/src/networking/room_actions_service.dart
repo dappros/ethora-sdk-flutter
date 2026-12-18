@@ -3,9 +3,21 @@ import '../core/room_events.dart';
 import '../models/chat_component_config.dart';
 import '../models/chat_room.dart';
 import 'api_client.dart';
+import 'media_upload_service.dart' show apiErrorCode;
 
 /// REST calls that change or describe a room (web `rooms.api.ts`,
 /// `roomMembers.api.ts`, `publicChats.api.ts`).
+/// 409 `PEER_SUSPENDED`: the account(s) cannot be messaged.
+class PeerSuspendedException implements Exception {
+  const PeerSuspendedException(this.xmppUsernames);
+  final List<String> xmppUsernames;
+  @override
+  String toString() => 'peer_suspended';
+}
+
+bool isPeerSuspendedError(ApiException e) =>
+    e.statusCode == 409 && apiErrorCode(e.body) == 'PEER_SUSPENDED';
+
 class RoomActionsService {
   RoomActionsService({
     required this.apiClient,
@@ -18,6 +30,9 @@ class RoomActionsService {
   final ChatComponentConfig config;
   final void Function(ChatLogEvent event)? log;
   final DateTime Function() _now;
+
+  /// Members the last [addMembers] skipped as suspended.
+  List<String> lastSkippedSuspended = const <String>[];
 
   String _enc(String value) => Uri.encodeComponent(value);
 
@@ -64,14 +79,34 @@ class RoomActionsService {
     String chatName,
     List<String> members,
   ) async {
-    final body = await apiClient.post(
-      '/v1/chats/users-access',
-      body: <String, dynamic>{'chatName': chatName, 'members': members},
-    );
+    final Map<String, dynamic> body;
+    try {
+      body = await apiClient.post(
+        '/v1/chats/users-access',
+        body: <String, dynamic>{'chatName': chatName, 'members': members},
+      );
+    } on ApiException catch (e) {
+      if (isPeerSuspendedError(e)) {
+        throw PeerSuspendedException(members.length == 1 ? members : const []);
+      }
+      rethrow;
+    }
     final results = body['results'];
-    return results is List
+    final list = results is List
         ? results.whereType<Map<String, dynamic>>().toList()
-        : const <Map<String, dynamic>>[];
+        : <Map<String, dynamic>>[];
+    // Skipped suspended members are reported and dropped from the list.
+    final skipped = <String>[];
+    list.removeWhere((r) {
+      final error = r['error'];
+      final code = r['code'] ?? (error is Map ? error['code'] : null);
+      if (code != 'PEER_SUSPENDED') return false;
+      final who = '${r['xmppUsername'] ?? r['username'] ?? r['member'] ?? r['jid'] ?? ''}';
+      if (who.isNotEmpty) skipped.add(who);
+      return true;
+    });
+    lastSkippedSuspended = skipped;
+    return list;
   }
 
   /// `DELETE /v1/chats/users-access`.
@@ -80,6 +115,32 @@ class RoomActionsService {
       '/v1/chats/users-access',
       body: <String, dynamic>{'chatName': chatName, 'members': members},
     );
+  }
+
+  /// `POST /v1/chats/blocked {user}` (idempotent).
+  Future<void> blockUser(String user) async {
+    await apiClient.post(
+      '/v1/chats/blocked',
+      body: <String, dynamic>{'user': user},
+    );
+  }
+
+  /// `DELETE /v1/chats/blocked/{user}`.
+  Future<void> unblockUser(String user) async {
+    await apiClient.delete('/v1/chats/blocked/${_enc(user)}');
+  }
+
+  /// `GET /v1/chats/blocked`: the blocked users' xmpp usernames.
+  Future<List<String>> blockedUsers() async {
+    final body = await apiClient.get('/v1/chats/blocked');
+    final items = body['items'];
+    return items is List
+        ? items
+            .whereType<Map>()
+            .map((u) => '${u['xmppUsername'] ?? ''}')
+            .where((u) => u.isNotEmpty)
+            .toList()
+        : const <String>[];
   }
 
   /// `DELETE /v1/chats {name}`.
@@ -97,11 +158,16 @@ class RoomActionsService {
     String username, {
     bool e2ee = false,
   }) async {
-    final body = await apiClient.post(
-      '/v1/chats/private',
-      body: <String, dynamic>{'username': username, if (e2ee) 'e2ee': true},
-    );
-    return _result(body);
+    try {
+      final body = await apiClient.post(
+        '/v1/chats/private',
+        body: <String, dynamic>{'username': username, if (e2ee) 'e2ee': true},
+      );
+      return _result(body);
+    } on ApiException catch (e) {
+      if (isPeerSuspendedError(e)) throw PeerSuspendedException([username]);
+      rethrow;
+    }
   }
 
   /// `POST /v1/chats`: a new group or public chat.

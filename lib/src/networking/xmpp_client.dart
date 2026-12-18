@@ -8,6 +8,8 @@ import 'package:xml/xml.dart';
 
 import '../core/chat_component_log.dart';
 import '../core/chat_component_state.dart';
+import '../core/chat_link.dart';
+import '../core/translation.dart';
 import '../models/chat_component_config.dart';
 import '../models/chat_message.dart';
 import '../models/chat_user.dart';
@@ -80,6 +82,13 @@ class MamPage {
   final List<ParsedStanza> modifiers;
 }
 
+/// An IQ answered `type="error"`; [condition] is the first error child
+/// (`item-not-found`, `service-unavailable`, ...).
+class XmppIqError extends StateError {
+  XmppIqError(String id, this.condition) : super('iq_error:$id');
+  final String condition;
+}
+
 class XmppAuthException implements Exception {
   XmppAuthException(this.condition);
   final String condition;
@@ -141,6 +150,16 @@ class XmppClient {
   void Function(ParsedEthoraEvent event)? onEthoraEvent;
   void Function(ParsedMembership membership)? onMembership;
   void Function(ParsedPresence presence)? onPresence;
+  void Function(ParsedMessageError error)? onMessageError;
+  void Function(ParsedModerationNotice notice)? onModeration;
+
+  /// Every inbound `<message/>` before any routing (web onXmppEvent).
+  void Function(XmlElement stanza)? onRawMessage;
+  void Function(ParsedTranslationUpdate update)? onTranslationUpdate;
+
+  /// RN ensureStreamAlive: while a send waits for its echo the keepalive
+  /// ping is skipped (a busy server must not look like a dead stream).
+  bool Function()? hasSendsAwaitingEcho;
 
   ChatConnectionState get state => _state;
   ChatConnectionState _state = ChatConnectionState.offline;
@@ -334,6 +353,7 @@ class XmppClient {
     _keepAliveTimer?.cancel();
     _keepAliveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (_state != ChatConnectionState.online) return;
+      if (hasSendsAwaitingEcho?.call() == true) return;
       final id = _nextId('ping');
       _trySend(
         '<iq type="get" id="$id" to="${xmlEscape(settings.host)}"><ping xmlns="urn:xmpp:ping"/></iq>',
@@ -354,7 +374,14 @@ class XmppClient {
     final pending = _pendingIq.remove(id);
     if (pending != null && !pending.isCompleted) {
       if (type == 'error') {
-        pending.completeError(StateError('iq_error:$id'));
+        final error = childOf(iq, 'error');
+        final condition = error?.childElements
+                .where((e) => e.name.local != 'text')
+                .firstOrNull
+                ?.name
+                .local ??
+            'unknown';
+        pending.completeError(XmppIqError(id, condition));
       } else {
         pending.complete(iq);
       }
@@ -403,9 +430,24 @@ class XmppClient {
   String nextStanzaId(String prefix) => _nextId(prefix);
 
   void _handleMessage(XmlElement node) {
+    try {
+      onRawMessage?.call(node);
+    } catch (e) {
+      _log(ChatLogLevel.warn, 'onXmppEvent failed: $e');
+    }
     for (final interceptor
         in List<bool Function(XmlElement message)>.of(messageInterceptors)) {
       if (interceptor(node)) return;
+    }
+    final error = parseMessageError(node);
+    if (error != null) {
+      onMessageError?.call(error);
+      return;
+    }
+    final translationUpdate = parseTranslationUpdate(node);
+    if (translationUpdate != null) {
+      onTranslationUpdate?.call(translationUpdate);
+      return;
     }
     final membership = parseMembershipStanza(node);
     if (membership != null) onMembership?.call(membership);
@@ -454,6 +496,8 @@ class XmppClient {
         onDisplayed?.call(parsed);
       case ParsedTyping():
         onTyping?.call(parsed);
+      case ParsedModerationNotice():
+        onModeration?.call(parsed);
     }
   }
 
@@ -562,7 +606,7 @@ class XmppClient {
     bool isReply = false,
     bool showInChannel = false,
     String mainMessage = '',
-    String langSource = 'en',
+    String? langSource = 'en',
   }) async {
     final attrs = <String, String>{
       'roomJID': roomJid,
@@ -582,7 +626,7 @@ class XmppClient {
       '<message to="${xmlEscape(roomJid)}" type="groupchat" id="${xmlEscape(messageId)}">'
       '${_dataElement(attrs)}'
       '<body>${xmlEscape(text)}</body>'
-      '<translate source="${xmlEscape(langSource)}"/>'
+      '${langSource == null ? '' : '<translate source="${xmlEscape(langSource)}"/>'}'
       '</message>',
     );
   }
@@ -644,6 +688,11 @@ class XmppClient {
     if (trimmedCaption.isNotEmpty) {
       attrs['caption'] = trimmedCaption;
     }
+    final sensitive = sensitiveOfUploads(list);
+    if (sensitive != null) {
+      attrs['isSensitive'] = 'true';
+      if (sensitive.isNotEmpty) attrs['sensitiveCategory'] = sensitive;
+    }
     final from = _boundJid == null ? '' : ' from="${xmlEscape(_boundJid!)}"';
     _sendRaw(
       '<message id="${xmlEscape(messageId)}" type="groupchat"$from to="${xmlEscape(roomJid)}">'
@@ -662,15 +711,24 @@ class XmppClient {
     required String roomJid,
     required String messageId,
     required List<String> reactions,
+    ReactionPushHint? push,
   }) async {
     final id = 'message-reaction:${DateTime.now().millisecondsSinceEpoch}';
     final jid = xmlEscape(_boundJid ?? '');
+    final attrs = <String, String>{
+      'senderFirstName': user.firstName ?? '',
+      'senderLastName': user.lastName ?? '',
+      'senderJID': _boundJid ?? '',
+      'roomJid': roomJid,
+      if ((user.photoUrl ?? '').isNotEmpty) 'photoURL': user.photoUrl!,
+      ...?push?.attributes,
+    };
     _sendRaw(
       '<message id="$id" type="groupchat"$_fromAttr to="${xmlEscape(roomJid)}">'
       '<reactions id="${xmlEscape(messageId)}" from="$jid" xmlns="urn:xmpp:reactions:0">'
       '${reactions.map((r) => '<reaction>${xmlEscape(r)}</reaction>').join()}'
       '</reactions>'
-      '<data senderFirstName="${xmlEscape(user.firstName ?? '')}" senderLastName="${xmlEscape(user.lastName ?? '')}"/>'
+      '${_dataElement(attrs)}'
       '<store xmlns="urn:xmpp:hints"/>'
       '</message>',
     );
@@ -847,6 +905,72 @@ class XmppClient {
     }
   }
 
+  /// Web getRoomAccessStanza: disco#info of a room. Never throws.
+  Future<RoomAccess> getRoomAccess(
+    String roomJid, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final id = _nextId('disco-info');
+    try {
+      final iq = await _sendIq(
+        id,
+        '<iq type="get" to="${xmlEscape(roomJid)}" id="$id">'
+        '<query xmlns="http://jabber.org/protocol/disco#info"/></iq>',
+        timeout: timeout,
+      );
+      final query = childOf(iq, 'query');
+      return roomAccessFromFeatures(<String>[
+        for (final f in query?.childElements ?? const <XmlElement>[])
+          if (f.name.local == 'feature') f.getAttribute('var') ?? '',
+      ]);
+    } on XmppIqError catch (e) {
+      return roomAccessFromError(e.condition);
+    } catch (_) {
+      return RoomAccess.unknown;
+    }
+  }
+
+  /// On-demand translation IQ (web requestTranslation.xmpp.ts). Never
+  /// throws: maps errors, timeouts and a missing socket to a result.
+  Future<OnDemandResult> requestTranslation({
+    required String roomJid,
+    required String archiveId,
+    required String lang,
+  }) async {
+    if (_state != ChatConnectionState.online) {
+      return const OnDemandResult(OnDemandStatus.failed,
+          reason: 'not-connected');
+    }
+    final id = _nextId('translation');
+    try {
+      final iq = await _sendIq(
+        id,
+        '<iq type="get" to="${xmlEscape(roomJid)}" id="$id">'
+        '<translation xmlns="$kTranslateNs" id="${xmlEscape(archiveId)}" lang="${xmlEscape(lang)}"/>'
+        '</iq>',
+        timeout: const Duration(seconds: 30),
+      );
+      return onDemandResultFromIq(
+        translations: parseTranslationsValue(
+          childOf(iq, 'translation')?.getAttribute('value'),
+        ),
+      );
+    } on XmppIqError catch (e) {
+      return onDemandResultFromIq(errorCondition: e.condition);
+    } on TimeoutException {
+      return const OnDemandResult(OnDemandStatus.failed, reason: 'timeout');
+    } catch (_) {
+      return const OnDemandResult(OnDemandStatus.failed,
+          reason: 'not-connected');
+    }
+  }
+
+  /// Drops the socket and reconnects (a send that got no answer for 60 s).
+  void forceReconnect() {
+    if (_manuallyClosed) return;
+    unawaited(_closeTransport().then((_) => _scheduleReconnect()));
+  }
+
   Future<void> disconnect() async {
     _manuallyClosed = true;
     _reconnectTimer?.cancel();
@@ -902,6 +1026,61 @@ class XmppClient {
   }
 }
 
+/// Push hints of a reaction (web 251c5cda): sent only when an emoji is
+/// added to someone else's message.
+class ReactionPushHint {
+  const ReactionPushHint({
+    required this.messageAuthor,
+    required this.messageText,
+    this.isMediafile = false,
+    this.mimetype = '',
+    this.fileName = '',
+  });
+
+  final String messageAuthor;
+  final String messageText;
+  final bool isMediafile;
+  final String mimetype;
+  final String fileName;
+
+  Map<String, String> get attributes => <String, String>{
+        'push': 'true',
+        'messageAuthor': messageAuthor,
+        'messageText': messageText,
+        'isMediafile': '$isMediafile',
+        'mimetype': mimetype,
+        'fileName': fileName,
+      };
+}
+
+/// Max characters of the target text in a reaction push.
+const int kReactionMessageTextMax = 120;
+
+/// Web rule: a hint only when adding, the new list is non-empty, and the
+/// target has an author who is not me. E2EE rooms send no text.
+ReactionPushHint? reactionPushHint({
+  required ChatMessage target,
+  required bool adding,
+  required List<String> next,
+  required bool targetIsMine,
+  required bool e2ee,
+}) {
+  final author = target.user.xmppUsername ?? target.user.id ?? '';
+  if (!adding || next.isEmpty || targetIsMine || author.isEmpty) return null;
+  final text = e2ee
+      ? ''
+      : (target.text.length > kReactionMessageTextMax
+          ? target.text.substring(0, kReactionMessageTextMax)
+          : target.text);
+  return ReactionPushHint(
+    messageAuthor: author,
+    messageText: text,
+    isMediafile: target.isMedia,
+    mimetype: target.mimeType ?? '',
+    fileName: target.data['originalName'] ?? target.data['fileName'] ?? '',
+  );
+}
+
 /// The `ns:getrooms:setprofile` IQ of a room picture (web setRoomImage).
 String buildRoomImageStanza({
   required String roomJid,
@@ -913,6 +1092,18 @@ String buildRoomImageStanza({
       'room_thumbnail="${xmlEscape(thumbnail)}" '
       'room_background="${xmlEscape(background)}" '
       'room="${xmlEscape(roomJid)}"/></iq>';
+}
+
+/// Web sensitiveMedia: null when no upload result is flagged, else the
+/// category of the first flagged one (may be empty).
+String? sensitiveOfUploads(List<Map<String, dynamic>> results) {
+  for (final r in results) {
+    final flag = r['sensitive'];
+    if (flag == true || flag?.toString() == 'true') {
+      return r['sensitiveCategory']?.toString() ?? '';
+    }
+  }
+  return null;
 }
 
 /// Parses the private store `chatjson` value (`{"room@conf": "1712..."}`).
