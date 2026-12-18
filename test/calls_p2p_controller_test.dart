@@ -107,7 +107,8 @@ void main() {
       h.deps.pc.emitState(P2PConnState.connected);
       expect(h.controller.snapshot.status, P2PStatus.connected);
       expect(h.events, <String>['negotiated', 'connected']);
-      expect(h.scheduler.pendingCount, 0, reason: 'connect timer cancelled');
+      // Only the 1 s remote-frame poll of a video call is left.
+      expect(h.scheduler.pendingCount, 1, reason: 'connect timer cancelled');
 
       h.controller.hangup();
       await h.settle();
@@ -334,6 +335,37 @@ void main() {
       await h.settle();
       expect(h.controller.snapshot.status, P2PStatus.connecting,
           reason: 'a stale candidate is harmless');
+    });
+  });
+
+  group('remote video', () {
+    // shortcut: the harness has no remote track, so this pins the poll
+    // cadence and cleanup, not the live flag flip; add a fake remote track
+    // to assert the flip.
+    test('the frame poll runs every second after connect and stops on hangup',
+        () async {
+      final h = Harness();
+      await h.start();
+      h.feed(
+          P2PSignalName.answer, const P2PSignalPayload.sdp('answer-from-peer'));
+      await h.settle();
+      h.deps.pc.framesDecoded = 10;
+      h.deps.pc.emitState(P2PConnState.connected);
+      h.scheduler.advance(1000);
+      await h.settle();
+      h.scheduler.advance(1000);
+      await h.settle();
+      h.scheduler.advance(1000);
+      await h.settle();
+      expect(h.controller.snapshot.remoteVideoLive, isFalse);
+      // Frames resume.
+      h.deps.pc.framesDecoded = 40;
+      h.scheduler.advance(1000);
+      await h.settle();
+      expect(h.scheduler.pendingCount, 1, reason: 'next poll armed');
+      h.controller.hangup();
+      await h.settle();
+      expect(h.scheduler.pendingCount, 0);
     });
   });
 

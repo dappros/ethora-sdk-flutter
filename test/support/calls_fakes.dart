@@ -97,6 +97,12 @@ class FakeStream implements P2PStream {
 }
 
 class FakePeerConnection implements P2PPeerConnection {
+  /// What getStats reports for the inbound video (null: no stream).
+  int? framesDecoded;
+
+  @override
+  Future<int?> inboundVideoFramesDecoded() async => framesDecoded;
+
   final List<String> calls = <String>[];
   final List<P2PCandidate> remoteCandidates = <P2PCandidate>[];
   final List<FakeSender> senders = <FakeSender>[];

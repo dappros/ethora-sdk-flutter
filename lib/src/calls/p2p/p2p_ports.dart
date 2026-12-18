@@ -91,6 +91,11 @@ abstract class P2PPeerConnection {
   Future<void> restartIce();
   Future<void> setIceServers(List<IceServerConfig> servers);
   Future<void> close();
+
+  /// `framesDecoded` of the inbound video RTP stream (getStats), null when
+  /// there is none. Used to tell a peer that turned its camera off
+  /// (`replaceTrack(null)` does not mute the remote track).
+  Future<int?> inboundVideoFramesDecoded();
 }
 
 /// Cancels a scheduled callback.

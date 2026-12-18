@@ -154,6 +154,21 @@ class WebRtcPeerConnection implements P2PPeerConnection {
   final rtc.RTCPeerConnection _pc;
   rtc.MediaStream? _fallbackRemote;
 
+  @override
+  Future<int?> inboundVideoFramesDecoded() async {
+    try {
+      for (final report in await _pc.getStats()) {
+        if (report.type != 'inbound-rtp') continue;
+        final v = report.values;
+        if (v['kind'] != 'video' && v['mediaType'] != 'video') continue;
+        final frames = v['framesDecoded'];
+        if (frames is num) return frames.toInt();
+        return int.tryParse('$frames');
+      }
+    } catch (_) {}
+    return null;
+  }
+
   // A sender that never named a stream: collect its tracks in one of our own.
   Future<void> _attachToFallbackStream(
     rtc.MediaStreamTrack native,
