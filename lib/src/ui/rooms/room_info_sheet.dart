@@ -236,7 +236,9 @@ class _RoomInfoViewState extends State<RoomInfoView> {
     final ok = await confirmChatAction(
       context,
       title: strings.t('modal.leaveChat.title'),
-      message: strings.t('modal.leaveChat.description'),
+      message: strings.t('modal.leaveChat.descriptionNamed', {
+        'name': roomDisplayTitle(room),
+      }),
       confirmLabel: strings.t('action.leave'),
       destructive: true,
     );
