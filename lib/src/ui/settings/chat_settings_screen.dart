@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/chat_component_controller.dart';
 import '../../core/chat_component_state.dart';
+import '../../core/translation.dart';
 import '../../i18n/chat_i18n.dart';
 import '../../models/chat_component_config.dart';
 import '../../models/chat_user.dart';
@@ -413,17 +414,23 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
                   label: strings.t('settings.languages.app'),
                   hint: strings.t('language.select'),
                   value: user?.appLanguage,
-                  options: languages?.appLanguages ?? kDefaultLanguageOptions,
+                  options: appLanguageChoices(
+                      widget.config, kDefaultLanguageOptions),
                   onChanged: (id) => _setLanguage(app: true, id: id),
                 ),
-                const SizedBox(height: 12),
-                _LanguagePicker(
-                  label: strings.t('settings.languages.chat'),
-                  hint: strings.t('language.select'),
-                  value: user?.chatLanguage,
-                  options: languages?.chatLanguages ?? kDefaultLanguageOptions,
-                  onChanged: (id) => _setLanguage(app: false, id: id),
-                ),
+                // `translates.languages: []` = no translation server.
+                if (chatLanguageChoices(widget.config, kDefaultLanguageOptions)
+                    .isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  _LanguagePicker(
+                    label: strings.t('settings.languages.chat'),
+                    hint: strings.t('language.select'),
+                    value: user?.chatLanguage,
+                    options: chatLanguageChoices(
+                        widget.config, kDefaultLanguageOptions),
+                    onChanged: (id) => _setLanguage(app: false, id: id),
+                  ),
+                ],
               ],
               if (showPush) ...[
                 _SectionTitle(strings.t('modal.chatProfile.notifications')),
@@ -590,7 +597,14 @@ class _LanguagePicker extends StatelessWidget {
     final theme = ChatUiScope.of(context).theme;
     // A stored language outside the list (a regional variant the host does
     // not offer) still shows as selected rather than crashing the dropdown.
-    final current = options.any((o) => o.id == value) ? value : null;
+    // Ticks compare base languages too: a reader on `fr` sees `fr-CA`.
+    final current = options.any((o) => o.id == value)
+        ? value
+        : options
+            .where((o) =>
+                value != null && toBaseLanguage(o.id) == toBaseLanguage(value))
+            .firstOrNull
+            ?.id;
     return InputDecorator(
       decoration: InputDecoration(
         labelText: label,

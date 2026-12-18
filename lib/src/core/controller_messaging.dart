@@ -160,10 +160,17 @@ extension ChatControllerMessaging on ChatComponentController {
       text: next,
     );
     // The echo confirms it; show it at once like the optimistic bubble.
+    // The old translations belonged to the old text.
     _updateMessage(
       draft.roomJid,
       draft.messageId,
-      (m) => m.copyWith(text: next, isEdited: true),
+      (m) => m.copyWith(
+        text: next,
+        isEdited: true,
+        translations: const <String, String>{},
+        translationPending: false,
+        clearTranslationPendingSince: true,
+      ),
     );
   }
 
@@ -295,6 +302,106 @@ extension ChatControllerMessaging on ChatComponentController {
     xmpp.onReceipt = _handleReceipt;
     xmpp.onDisplayed = _handleDisplayed;
     xmpp.onMessageError = _handleMessageError;
+    xmpp.onTranslationUpdate = _handleTranslationUpdate;
+  }
+
+  // --- async and on-demand translation (T1, T3) ------------------------------
+
+  /// `<translation-update/>` from the room: set the translations (or give
+  /// up on `failed`) on every copy; unknown messages are buffered 5 min.
+  void _handleTranslationUpdate(ParsedTranslationUpdate update) {
+    if (update.roomJid.isEmpty || update.ids.isEmpty) return;
+    if (_roomByJid(update.roomJid) == null) return;
+    _applyTranslationUpdate(update.roomJid, update.ids, update.translations);
+  }
+
+  void _applyTranslationUpdate(
+    String roomJid,
+    List<String> ids,
+    Map<String, String>? translations,
+  ) {
+    final matched = _updateMessageEverywhere(
+      roomJid,
+      ids.toSet(),
+      (m) => m.copyWith(
+        translations: translations,
+        translationPending: false,
+        clearTranslationPendingSince: true,
+      ),
+    );
+    if (matched || translations == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final room = _bufferedTranslations.putIfAbsent(
+      roomJid,
+      () => <String, (Map<String, String>, int)>{},
+    );
+    room.removeWhere((_, v) => now - v.$2 > kBufferedTranslationTtlMs);
+    for (final id in ids) {
+      if (room.length >= kBufferedTranslationsPerRoom) break;
+      room[id] = (translations, now);
+    }
+  }
+
+  ChatMessage _takeBufferedTranslation(ChatMessage message) {
+    final room = _bufferedTranslations[message.roomJid];
+    if (room == null || room.isEmpty) return message;
+    final hit = room.remove(message.id) ??
+        (message.xmppId == null ? null : room.remove(message.xmppId));
+    if (hit == null) return message;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - hit.$2 > kBufferedTranslationTtlMs) return message;
+    return message.copyWith(
+      translations: hit.$1,
+      translationPending: false,
+      clearTranslationPendingSince: true,
+    );
+  }
+
+  /// On-demand translation is usable this session (web
+  /// isOnDemandAvailable): the server did not answer `unsupported`.
+  bool get onDemandTranslationAvailable => _onDemand.isAvailable;
+
+  /// Asks the server to translate [message] into [targetLocale]'s base
+  /// language (web on-demand mode). The bubble shows "Translating..." while
+  /// it runs; the result lands on the message. Null when it is not asked.
+  OnDemandTicket? requestTranslation(
+    ChatMessage message,
+    String targetLocale, {
+    bool force = false,
+  }) {
+    final xmpp = _xmpp;
+    if (xmpp == null) return null;
+    final roomJid = message.roomJid;
+    final id = message.id;
+    return _onDemand.request(
+      roomJid: roomJid,
+      archiveId: id,
+      lang: toBaseLanguage(targetLocale),
+      force: force,
+      requester: (room, archiveId, lang) =>
+          _xmpp?.requestTranslation(
+            roomJid: room,
+            archiveId: archiveId,
+            lang: lang,
+          ) ??
+          Future<OnDemandResult>.value(const OnDemandResult(
+            OnDemandStatus.failed,
+            reason: 'not-connected',
+          )),
+      onStart: () {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        _updateMessageEverywhere(
+          roomJid,
+          <String>{id},
+          (m) => m.copyWith(
+            translationPending: true,
+            translationPendingSince: now,
+          ),
+        );
+      },
+      onSettle: (translations) =>
+          _applyTranslationUpdate(roomJid, <String>[id], translations),
+    );
   }
 
   /// Web confirmDuplicateDelivered / RN rejectPendingSend: a server answer
@@ -516,3 +623,7 @@ int compareReactionTs(String? a, String? b) {
   if (tx <= 0 || ty <= 0) return 0;
   return tx.compareTo(ty);
 }
+
+/// RN PENDING_TRANSLATION_TTL_MS / PENDING_TRANSLATIONS_PER_ROOM.
+const int kBufferedTranslationTtlMs = 300000;
+const int kBufferedTranslationsPerRoom = 200;

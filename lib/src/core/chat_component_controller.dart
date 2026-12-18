@@ -40,6 +40,7 @@ import 'history_cursor.dart';
 import 'jump_window.dart';
 import 'message_search_session.dart';
 import 'room_events.dart';
+import 'translation.dart';
 import '../networking/message_search_service.dart';
 import '../networking/room_actions_service.dart';
 import '../networking/files_service.dart';
@@ -163,6 +164,13 @@ class ChatComponentController {
   /// Text sends waiting for their echo: id -> first send ms (RN awaitingEcho).
   final Map<String, int> _awaitingEcho = <String, int>{};
   final Set<String> _watchdogExtended = <String>{};
+
+  /// Translation updates whose message is not loaded yet: room -> id ->
+  /// (translations, received ms). RN pendingTranslations.
+  final Map<String, Map<String, (Map<String, String>, int)>>
+      _bufferedTranslations =
+      <String, Map<String, (Map<String, String>, int)>>{};
+  final OnDemandScheduler _onDemand = OnDemandScheduler();
   final Map<String, Map<String, (String, Timer)>> _typers =
       <String, Map<String, (String, Timer)>>{};
   final Set<String> _historyInFlight = <String>{};
@@ -939,6 +947,8 @@ class ChatComponentController {
     _pendingWatchdogs.clear();
     _awaitingEcho.clear();
     _watchdogExtended.clear();
+    _bufferedTranslations.clear();
+    _onDemand.reset();
     for (final room in _typers.values) {
       for (final entry in room.values) {
         entry.$2.cancel();
@@ -994,6 +1004,7 @@ class ChatComponentController {
   }
 
   void _handleIncomingMessage(ChatMessage incoming) {
+    incoming = _takeBufferedTranslation(incoming);
     final map = <String, List<ChatMessage>>{...state.value.messagesByRoom};
     final roomMessages = <ChatMessage>[
       ...(map[incoming.roomJid] ?? <ChatMessage>[]),
@@ -1060,12 +1071,65 @@ class ChatComponentController {
     _afterIncomingMessage(incoming, wasOwnEcho: acked != null);
   }
 
+  /// T2: the edit carries the new text's translations (or a pending mark);
+  /// the old ones belonged to the old text and are dropped.
   void _handleEdit(ParsedEdit edit) {
-    _updateMessage(
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _updateMessageEverywhere(
       edit.roomJid,
-      edit.targetId,
-      (m) => m.copyWith(text: edit.text, isEdited: true),
+      <String>{edit.targetId},
+      (m) => m.copyWith(
+        text: edit.text,
+        isEdited: true,
+        translations: edit.translations ?? const <String, String>{},
+        translationPending: edit.translationPending,
+        translationPendingSince: edit.translationPending ? now : null,
+        clearTranslationPendingSince: !edit.translationPending,
+      ),
     );
+  }
+
+  /// Applies [update] to every copy of a message (live list and jump
+  /// window) whose `id` or `xmppId` is in [ids]. Returns true on a match.
+  bool _updateMessageEverywhere(
+    String roomJid,
+    Set<String> ids,
+    ChatMessage Function(ChatMessage message) update,
+  ) {
+    if (_disposed) return false;
+    var matched = false;
+    List<ChatMessage>? apply(List<ChatMessage>? list) {
+      if (list == null) return null;
+      var changed = false;
+      final next = list.map((m) {
+        if (ids.contains(m.id) || (m.xmppId != null && ids.contains(m.xmppId))) {
+          changed = true;
+          return update(m);
+        }
+        return m;
+      }).toList();
+      if (changed) matched = true;
+      return changed ? next : null;
+    }
+
+    final live = apply(state.value.messagesByRoom[roomJid]);
+    final window = apply(state.value.jumpWindowByRoom[roomJid]);
+    if (live == null && window == null) return false;
+    state.value = state.value.copyWith(
+      messagesByRoom: live == null
+          ? null
+          : <String, List<ChatMessage>>{
+              ...state.value.messagesByRoom,
+              roomJid: live,
+            },
+      jumpWindowByRoom: window == null
+          ? null
+          : <String, List<ChatMessage>>{
+              ...state.value.jumpWindowByRoom,
+              roomJid: window,
+            },
+    );
+    return matched;
   }
 
   void _handleDelete(ParsedDelete delete) {

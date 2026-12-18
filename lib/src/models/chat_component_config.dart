@@ -496,6 +496,8 @@ class ChatTranslatesConfig {
     this.readerLocale,
     this.onTranslate,
     this.showTranslateForMessage,
+    this.showMachineTranslationNotice,
+    this.languages,
   });
 
   final bool enabled;
@@ -512,6 +514,14 @@ class ChatTranslatesConfig {
 
   /// Host predicate that decides whether a message shows the action.
   final bool Function(ChatMessage message)? showTranslateForMessage;
+
+  /// "Machine translation" notice under translated text; shown unless false.
+  final bool? showMachineTranslationNotice;
+
+  /// `result.translateLanguages` of `GET /v1/apps/get-config`, as is (e.g.
+  /// `["en-CA","fr-CA"]`). Drives the language lists; `[]` means the app has
+  /// no translation server. Null keeps the built-in lists.
+  final List<String>? languages;
 }
 
 /// One selectable language: BCP-47 [id] and the language's own [name].

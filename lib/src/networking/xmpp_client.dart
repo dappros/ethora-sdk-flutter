@@ -8,6 +8,7 @@ import 'package:xml/xml.dart';
 
 import '../core/chat_component_log.dart';
 import '../core/chat_component_state.dart';
+import '../core/translation.dart';
 import '../models/chat_component_config.dart';
 import '../models/chat_message.dart';
 import '../models/chat_user.dart';
@@ -78,6 +79,13 @@ class MamPage {
   /// (`deliver: false`); a delivering page applies them through the
   /// callbacks instead.
   final List<ParsedStanza> modifiers;
+}
+
+/// An IQ answered `type="error"`; [condition] is the first error child
+/// (`item-not-found`, `service-unavailable`, ...).
+class XmppIqError extends StateError {
+  XmppIqError(String id, this.condition) : super('iq_error:$id');
+  final String condition;
 }
 
 class XmppAuthException implements Exception {
@@ -361,7 +369,14 @@ class XmppClient {
     final pending = _pendingIq.remove(id);
     if (pending != null && !pending.isCompleted) {
       if (type == 'error') {
-        pending.completeError(StateError('iq_error:$id'));
+        final error = childOf(iq, 'error');
+        final condition = error?.childElements
+                .where((e) => e.name.local != 'text')
+                .firstOrNull
+                ?.name
+                .local ??
+            'unknown';
+        pending.completeError(XmppIqError(id, condition));
       } else {
         pending.complete(iq);
       }
@@ -866,6 +881,41 @@ class XmppClient {
         transport.send('<close xmlns="$_nsFraming"/>');
       } catch (_) {}
       await transport.close();
+    }
+  }
+
+  /// On-demand translation IQ (web requestTranslation.xmpp.ts). Never
+  /// throws: maps errors, timeouts and a missing socket to a result.
+  Future<OnDemandResult> requestTranslation({
+    required String roomJid,
+    required String archiveId,
+    required String lang,
+  }) async {
+    if (_state != ChatConnectionState.online) {
+      return const OnDemandResult(OnDemandStatus.failed,
+          reason: 'not-connected');
+    }
+    final id = _nextId('translation');
+    try {
+      final iq = await _sendIq(
+        id,
+        '<iq type="get" to="${xmlEscape(roomJid)}" id="$id">'
+        '<translation xmlns="$kTranslateNs" id="${xmlEscape(archiveId)}" lang="${xmlEscape(lang)}"/>'
+        '</iq>',
+        timeout: const Duration(seconds: 30),
+      );
+      return onDemandResultFromIq(
+        translations: parseTranslationsValue(
+          childOf(iq, 'translation')?.getAttribute('value'),
+        ),
+      );
+    } on XmppIqError catch (e) {
+      return onDemandResultFromIq(errorCondition: e.condition);
+    } on TimeoutException {
+      return const OnDemandResult(OnDemandStatus.failed, reason: 'timeout');
+    } catch (_) {
+      return const OnDemandResult(OnDemandStatus.failed,
+          reason: 'not-connected');
     }
   }
 
