@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../calls/booking/scheduled_call_rules.dart';
 import '../../calls/call_log.dart';
+import '../calls/booking/scheduled_call_views.dart';
 import '../../core/chat_component_controller.dart';
 import '../../core/message_reference.dart';
 import '../../core/receipts.dart';
@@ -226,6 +228,9 @@ class _MessageListViewState extends State<MessageListView> {
     );
   }
 
+  List<ChatMessage>? _latestCardsFor;
+  Set<String> _latestCards = <String>{};
+
   Widget _buildMessage(
     ChatUiScope ui,
     int index,
@@ -238,6 +243,24 @@ class _MessageListViewState extends State<MessageListView> {
       return KeyedSubtree(
         key: key,
         child: _SystemPill(text: ui.strings.t('list.newMessages')),
+      );
+    }
+    final scheduled = ScheduledCallMeta.fromMessage(message);
+    if (scheduled != null) {
+      // One card per slug: only the newest message of a call renders it.
+      if (!identical(_latestCardsFor, widget.messages)) {
+        _latestCardsFor = widget.messages;
+        _latestCards = latestScheduledCallMessageIds(widget.messages);
+      }
+      return KeyedSubtree(
+        key: key,
+        child: _latestCards.contains(message.id)
+            ? ScheduledCallCard(
+                controller: widget.controller,
+                meta: scheduled,
+                room: widget.room,
+              )
+            : const SizedBox.shrink(),
       );
     }
     if (message.system) {

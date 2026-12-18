@@ -51,3 +51,14 @@ export '../src/core/translation.dart'
     show OnDemandTicket, OnDemandResult, OnDemandStatus;
 export '../src/networking/trust_safety_service.dart' show AgeStatus;
 export '../src/networking/media_upload_service.dart' show UploadBlockedException;
+export '../src/calls/booking/scheduled_call_rules.dart'
+    show
+        ScheduledCallMeta,
+        ScheduledCallPhase,
+        isScheduledCallReminderPush,
+        kScheduledCallReminderPushType,
+        parseScheduledCallLink,
+        scheduledCallSlugFromPush;
+export '../src/calls/booking/scheduled_calls_api.dart';
+export '../src/ui/calls/booking/scheduled_call_views.dart'
+    show ScheduledCallCard, ScheduledCallPrejoinView, showScheduleCallSheet;

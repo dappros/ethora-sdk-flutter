@@ -27,6 +27,10 @@ extension ChatControllerPush on ChatComponentController {
   /// Opens the room the push points at; when the room list does not have it
   /// yet it stays pending for 5 minutes. Call pushes go to [onCallPush].
   Future<PushPayloadOutcome> handlePushPayload(Map<String, dynamic> data) {
+    // A scheduled-call reminder opens its pre-join panel, not just the room.
+    if (handleScheduledCallPush(data)) {
+      return Future<PushPayloadOutcome>.value(PushPayloadOutcome.scheduledCall);
+    }
     return _push.handlePushPayload(data);
   }
 

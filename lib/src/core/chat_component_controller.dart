@@ -27,6 +27,10 @@ import '../networking/user_api.dart';
 import '../networking/xmpp_client.dart';
 import '../networking/xmpp_credentials.dart';
 import '../calls/call_log.dart';
+import '../calls/call_mode.dart' show CallKind;
+import '../calls/booking/pending_scheduled_call.dart';
+import '../calls/booking/scheduled_call_rules.dart';
+import '../calls/booking/scheduled_calls_api.dart';
 import '../calls/calls_coordinator.dart';
 import '../calls/calls_platform.dart';
 import '../models/video_calls_config.dart';
@@ -60,6 +64,7 @@ part 'controller_push.dart';
 part 'controller_calls.dart';
 part 'controller_safety.dart';
 part 'controller_config.dart';
+part 'controller_booking.dart';
 
 typedef XmppClientFactory = XmppClient Function({
   required XmppSettings settings,
@@ -171,6 +176,7 @@ class ChatComponentController {
   ChatComponentConfig _hostConfig;
   Map<String, Object> _remoteRecord = const <String, Object>{};
   final _LiveConfigRuntime _live = _LiveConfigRuntime();
+  final _BookingRuntime _booking = _BookingRuntime();
 
   /// [config] as a listenable: the UI re-renders when it changes.
   late final ValueNotifier<ChatComponentConfig> liveConfig;
@@ -1005,6 +1011,7 @@ class ChatComponentController {
     _disposeJumpRuntime();
     _disposeRoomsRuntime();
     _disposeCallsRuntime();
+    _disposeBookingRuntime();
   }
 
   void _appendPendingMessage(ChatMessage message) {

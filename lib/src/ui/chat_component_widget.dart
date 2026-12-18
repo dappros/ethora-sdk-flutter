@@ -15,6 +15,8 @@ import 'rooms/room_list_view.dart';
 import 'search/message_search_page.dart';
 import 'settings/chat_settings_screen.dart';
 import 'account_blocked_notice.dart';
+import 'calls/booking/scheduled_call_views.dart';
+import 'rooms/room_ui.dart' show showChatSheet;
 
 /// Width from which the room list and the open chat sit side by side.
 const double kChatSplitBreakpoint = 720;
@@ -77,6 +79,7 @@ class _ChatComponentState extends State<ChatComponent> {
   @override
   void initState() {
     super.initState();
+
     if (!identical(widget.config, widget.controller.config)) {
       widget.controller.updateConfig(widget.config);
     }
@@ -87,6 +90,7 @@ class _ChatComponentState extends State<ChatComponent> {
 
   @override
   void dispose() {
+
     _emailController.dispose();
     _passwordController.dispose();
     _jwtController.dispose();
@@ -147,7 +151,10 @@ class _ChatComponentState extends State<ChatComponent> {
                   child: CallOverlayHost(
                     controller: widget.controller,
                     config: _config,
-                    child: _buildBody(context, state, strings, theme),
+                    child: _PrejoinHost(
+                      controller: widget.controller,
+                      child: _buildBody(context, state, strings, theme),
+                    ),
                   ),
                 ),
               ),
@@ -489,4 +496,55 @@ class _LoginCard extends StatelessWidget {
       ),
     );
   }
+}
+
+
+/// Shows the scheduled-call pre-join panel when the controller asks for it
+/// (deep link, reminder push). Lives inside the SDK's UI scope.
+class _PrejoinHost extends StatefulWidget {
+  const _PrejoinHost({required this.controller, required this.child});
+
+  final ChatComponentController controller;
+  final Widget child;
+
+  @override
+  State<_PrejoinHost> createState() => _PrejoinHostState();
+}
+
+class _PrejoinHostState extends State<_PrejoinHost> {
+  String? _shown;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.scheduledCallPrejoin.addListener(_onPrejoin);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.scheduledCallPrejoin.removeListener(_onPrejoin);
+    super.dispose();
+  }
+
+  void _onPrejoin() {
+    final p = widget.controller.scheduledCallPrejoin.value;
+    if (p == null || !mounted || _shown == p.slug) return;
+    _shown = p.slug;
+    showChatSheet<void>(
+      context,
+      builder: (_) => ValueListenableBuilder<ScheduledCallPrejoin?>(
+        valueListenable: widget.controller.scheduledCallPrejoin,
+        builder: (context, value, _) => ScheduledCallPrejoinView(
+          controller: widget.controller,
+          prejoin: value ?? p,
+        ),
+      ),
+    ).whenComplete(() {
+      _shown = null;
+      widget.controller.closeScheduledCallPrejoin();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

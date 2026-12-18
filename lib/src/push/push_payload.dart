@@ -1,5 +1,5 @@
 /// What [handlePushPayload] did with a tapped push.
-enum PushPayloadOutcome { call, room, pending, unknown }
+enum PushPayloadOutcome { call, room, pending, unknown, scheduledCall }
 
 const Set<String> _callPushTypes = <String>{
   'call',

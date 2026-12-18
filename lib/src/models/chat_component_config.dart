@@ -94,6 +94,30 @@ class RemoteAppearanceConfig {
   final int initialWaitMs;
 }
 
+/// Web `scheduledCalls`.
+class ScheduledCallsConfig {
+  const ScheduledCallsConfig({
+    this.enabled,
+    this.onOpenError,
+    this.hosts,
+    this.schemes,
+  });
+
+  /// False hides "Schedule call" and Join (cards stay readable).
+  final bool? enabled;
+
+  /// `reason`: `not-found`, `not-a-member`, `cancelled` or `network`.
+  final void Function({required String slug, required String reason})?
+      onOpenError;
+
+  /// Extra https hosts for `https://<host>/call/<slug>`
+  /// (`app.chat.ethora.com` is always accepted).
+  final List<String>? hosts;
+
+  /// Custom URL schemes (no `://`); null accepts any custom scheme.
+  final List<String>? schemes;
+}
+
 /// Web `uploads`: `auto` tries `/v2/files/secure` and falls back to
 /// `/v1/files/`, `secure` never falls back, `legacy` never calls secure.
 class ChatUploadsConfig {
@@ -205,6 +229,7 @@ class ChatComponentConfig {
     this.onAccountBlocked,
     this.remoteAppearance,
     this.uploads,
+    this.scheduledCalls,
   });
 
   final String? appId;
@@ -333,6 +358,9 @@ class ChatComponentConfig {
 
   /// Upload route (start-time only).
   final ChatUploadsConfig? uploads;
+
+  /// Scheduled calls (booking). On whenever `videoCalls.enabled`.
+  final ScheduledCallsConfig? scheduledCalls;
 
   /// Web `features.userBlock && !disableUserBlock`.
   bool get userBlockEnabled =>
@@ -474,6 +502,7 @@ class ChatComponentConfig {
       onAccountBlocked: onAccountBlocked,
       remoteAppearance: remoteAppearance,
       uploads: uploads,
+      scheduledCalls: scheduledCalls,
     );
   }
 

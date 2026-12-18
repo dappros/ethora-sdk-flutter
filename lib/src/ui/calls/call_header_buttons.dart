@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'booking/scheduled_call_views.dart';
+
 import '../../calls/call_mode.dart';
 import '../../core/chat_component_controller.dart';
 import '../../models/chat_component_config.dart';
@@ -57,6 +59,16 @@ class CallHeaderButtons extends StatelessWidget {
                   ? null
                   : () => calls.startCall(room, CallKind.video),
             ),
+            if (controller.scheduledCallsEnabled && cfg.hasLivekitUrl)
+              IconButton(
+                tooltip: strings.t('scheduledCall.action.schedule'),
+                icon: Icon(Icons.event_outlined, color: iconColor),
+                onPressed: () => showScheduleCallSheet(
+                  context,
+                  controller: controller,
+                  room: room,
+                ),
+              ),
             if (cfg.enableAudioCalls)
               IconButton(
                 tooltip: disabledReason ?? strings.t('action.audioCall'),
